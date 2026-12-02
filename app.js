@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-import { getFirestore, collection, addDoc, query, where, getDocs, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+import { getFirestore, collection, addDoc, query, where, getDocs, getDoc, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDhLfZ7vzJBaWqoEIzJ3M-dYrsA3Pc26YY",
@@ -10,151 +10,365 @@ const firebaseConfig = {
   messagingSenderId: "907995170773",
   appId: "1:907995170773:web:0434a35f0d65826fbe5f5c"
 };
-
 const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const db = getFirestore(app);
-const provider = new GoogleAuthProvider();
+const auth = getAuth(app), db = getFirestore(app), provider = new GoogleAuthProvider();
+const $ = id => document.getElementById(id);
 
-let currentUser = null;
-let currentView = "subjects";
-let selectedSubject = "";
-let selectedChapterId = "";
-let selectedChapterName = "";
-let selectedDppId = "";
-let selectedDppName = "";
+let currentUser = null, currentView = "subjects";
+let selectedSubject = "", selectedChapterId = "", selectedChapterName = "", selectedDppId = "", selectedDppName = "";
+let nextQNumber = 1, pendingFile = null, crops = [];
 
-const authScreen = document.getElementById("auth-screen");
-const appScreen = document.getElementById("app-screen");
-const contentArea = document.getElementById("content-render-area");
-const currentTitle = document.getElementById("current-title");
-const btnBack = document.getElementById("btn-back");
-const fabAdd = document.getElementById("fab-add");
-const modalContainer = document.getElementById("modal-container");
-const formModalCard = document.getElementById("form-modal-card");
-const viewerModalCard = document.getElementById("viewer-modal-card");
-const modalError = document.getElementById("modal-error-message");
+const contentArea = $("content-render-area"), currentTitle = $("current-title"), crumbs = $("crumbs");
+const btnBack = $("btn-back"), fabAdd = $("fab-add"), actionBar = $("action-bar");
+const modalContainer = $("modal-container"), cards = ["form-modal-card", "scan-modal-card", "viewer-modal-card", "edit-card"].map($);
+const modalError = $("modal-error-message");
 
-// --- Auth ---
-document.getElementById("btn-login").addEventListener("click", () => signInWithPopup(auth, provider));
-document.getElementById("btn-logout").addEventListener("click", () => signOut(auth));
+const toast = msg => { const t = $("toast"); t.textContent = msg; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 2600); };
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const today = () => new Date().toISOString().slice(0, 10);
+const fmt = d => d ? new Date(d + "T00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
 
+// ---------- Auth ----------
+$("btn-login").addEventListener("click", () => signInWithPopup(auth, provider));
+$("btn-logout").addEventListener("click", () => signOut(auth));
 onAuthStateChanged(auth, user => {
-  if (user) { currentUser = user; authScreen.classList.add("hidden"); appScreen.classList.remove("hidden"); navigateToSubjects(); }
-  else { currentUser = null; appScreen.classList.add("hidden"); authScreen.classList.remove("hidden"); }
+  currentUser = user;
+  $("auth-screen").classList.toggle("hidden", !!user);
+  $("app-screen").classList.toggle("hidden", !user);
+  if (user) navigateToSubjects();
 });
 
-// --- Navigation ---
+// ---------- Rendering ----------
+function setHeader(title, trail, canBack, canAdd, canScan) {
+  currentTitle.textContent = title; crumbs.textContent = trail;
+  btnBack.classList.toggle("hidden", !canBack);
+  fabAdd.classList.toggle("hidden", !canAdd);
+  actionBar.classList.toggle("hidden", !canScan);
+}
+const skeleton = () => contentArea.innerHTML = '<div class="skeleton"></div>'.repeat(3);
+function card({ icon, title, sub, badge, onOpen, onDelete }, i = 0) {
+  const d = document.createElement("div");
+  d.className = "tracker-card"; d.style.animationDelay = i * 30 + "ms";
+  d.innerHTML = `<span class="card-icon material-icons">${icon}</span><div class="card-body"><div class="card-title">${esc(title)}</div>${sub ? `<div class="card-sub">${esc(sub)}</div>` : ""}</div>${badge ? `<span class="badge">${badge}</span>` : ""}${onDelete ? '<span class="material-icons delete-btn">delete</span>' : ""}`;
+  d.addEventListener("click", onOpen);
+  if (onDelete) d.querySelector(".delete-btn").addEventListener("click", e => { e.stopPropagation(); onDelete(); });
+  contentArea.appendChild(d);
+}
+const empty = (icon, text) => contentArea.innerHTML = `<div class="empty"><span class="material-icons">${icon}</span>${text}</div>`;
+async function fetchList(col, ...cons) {
+  const snap = await getDocs(query(collection(db, col), ...cons));
+  return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+}
+
+// ---------- Navigation ----------
 function navigateToSubjects() {
-  currentView = "subjects";
-  currentTitle.textContent = "Subjects";
-  btnBack.classList.add("hidden");
-  fabAdd.classList.add("hidden");
+  currentView = "subjects"; setHeader("Subjects", "DPP Tracker", false, false, false);
   contentArea.innerHTML = "";
-  ["Physics", "Chemistry", "Math"].forEach(subj => {
-    const div = document.createElement("div");
-    div.className = "tracker-card";
-    div.innerHTML = `<span class="card-title">${subj}</span>`;
-    div.addEventListener("click", () => { selectedSubject = subj; navigateToChapters(); });
-    contentArea.appendChild(div);
-  });
+  [["Physics", "bolt"], ["Chemistry", "science"], ["Math", "calculate"]].forEach(([s, icon], i) =>
+    card({ icon, title: s, sub: "Open chapters", onOpen: () => { selectedSubject = s; navigateToChapters(); } }, i));
 }
 
 async function navigateToChapters() {
-  currentView = "chapters";
-  currentTitle.textContent = `${selectedSubject} - Chapters`;
-  btnBack.classList.remove("hidden");
-  fabAdd.classList.remove("hidden");
-  contentArea.innerHTML = "Loading...";
+  currentView = "chapters"; setHeader(`${selectedSubject}`, "Chapters", true, true, false); skeleton();
   try {
-    const q = query(collection(db, "chapters"), where("userId", "==", currentUser.uid), where("subject", "==", selectedSubject));
-    const snapshot = await getDocs(q);
+    const items = await fetchList("chapters", where("userId", "==", currentUser.uid), where("subject", "==", selectedSubject));
+    if (!items.length) return empty("menu_book", "No chapters yet. Tap + to add one.");
     contentArea.innerHTML = "";
-    snapshot.forEach(docSnap => {
-      const item = { id: docSnap.id, ...docSnap.data() };
-      const div = document.createElement("div");
-      div.className = "tracker-card";
-      div.innerHTML = `<div>${item.name}</div><span class="material-icons delete-btn">delete</span>`;
-      div.querySelector("div").addEventListener("click", () => { selectedChapterId = item.id; selectedChapterName = item.name; navigateToDpps(); });
-      div.querySelector(".delete-btn").addEventListener("click", (e) => { e.stopPropagation(); deleteRecord('chapters', item.id); });
-      contentArea.appendChild(div);
-    });
-  } catch (err) { contentArea.innerHTML = "Error: " + err.message; }
+    items.forEach((it, i) => card({ icon: "menu_book", title: it.name, sub: fmt(it.date), onOpen: () => { selectedChapterId = it.id; selectedChapterName = it.name; navigateToDpps(); }, onDelete: () => deleteRecord("chapters", it.id) }, i));
+  } catch (err) { empty("error_outline", "Error: " + esc(err.message)); }
 }
 
 async function navigateToDpps() {
-  currentView = "dpps";
-  currentTitle.textContent = `${selectedChapterName} - DPPs`;
-  contentArea.innerHTML = "Loading...";
+  currentView = "dpps"; setHeader(selectedChapterName, `${selectedSubject} › DPPs`, true, true, false); skeleton();
   try {
-    const q = query(collection(db, "dpps"), where("chapterId", "==", selectedChapterId));
-    const snapshot = await getDocs(q);
+    const items = await fetchList("dpps", where("chapterId", "==", selectedChapterId));
+    if (!items.length) return empty("assignment", "No DPPs yet. Tap + to add one.");
     contentArea.innerHTML = "";
-    snapshot.forEach(docSnap => {
-      const item = { id: docSnap.id, ...docSnap.data() };
-      const div = document.createElement("div");
-      div.className = "tracker-card";
-      div.innerHTML = `<div>${item.name}</div><span class="material-icons delete-btn">delete</span>`;
-      div.querySelector("div").addEventListener("click", () => { selectedDppId = item.id; selectedDppName = item.name; navigateToQuestions(); });
-      div.querySelector(".delete-btn").addEventListener("click", (e) => { e.stopPropagation(); deleteRecord('dpps', item.id); });
-      contentArea.appendChild(div);
-    });
-  } catch (err) { contentArea.innerHTML = "Error: " + err.message; }
+    items.forEach((it, i) => card({ icon: "assignment", title: it.name, sub: fmt(it.date), onOpen: () => { selectedDppId = it.id; selectedDppName = it.name; navigateToQuestions(); }, onDelete: () => deleteRecord("dpps", it.id) }, i));
+  } catch (err) { empty("error_outline", "Error: " + esc(err.message)); }
 }
 
 async function navigateToQuestions() {
-  currentView = "questions";
-  currentTitle.textContent = `${selectedDppName} - Solutions`;
-  contentArea.innerHTML = "Loading...";
+  currentView = "questions"; setHeader(selectedDppName, `${selectedChapterName} › Solutions`, true, true, true); skeleton();
   try {
-    const q = query(collection(db, "questions"), where("dppId", "==", selectedDppId));
-    const snapshot = await getDocs(q);
+    const items = (await fetchList("questions", where("dppId", "==", selectedDppId))).sort((a, b) => (a.number || 0) - (b.number || 0));
+    nextQNumber = items.length ? Math.max(...items.map(q => +q.number || 0)) + 1 : 1;
+    if (!items.length) return empty("quiz", "No questions yet. Use the AI cropper or tap +.");
     contentArea.innerHTML = "";
-    const questions = [];
-    snapshot.forEach(d => questions.push({ id: d.id, ...d.data() }));
-    questions.sort((a, b) => (a.number || 0) - (b.number || 0));
-    questions.forEach(item => {
-      const hasFile = !!item.fileDataStream;
-      const div = document.createElement("div");
-      div.className = "tracker-card";
-      div.innerHTML = `<div>Question ${item.number}</div><span class="material-icons delete-btn">delete</span>`;
-      div.querySelector("div").addEventListener("click", () => { if(hasFile) openInlineFile(item.id, `Question ${item.number}`); });
-      div.querySelector(".delete-btn").addEventListener("click", (e) => { e.stopPropagation(); deleteRecord('questions', item.id); });
-      contentArea.appendChild(div);
+    items.forEach((it, i) => {
+      const has = !!it.fileDataStream;
+      card({ icon: has ? "image" : "notes", title: `Question ${it.number}`, sub: it.notes ? it.notes.slice(0, 60) : fmt(it.date), badge: has ? "View" : "", onOpen: () => has ? openInlineFile(it.id, `Question ${it.number}`) : toast(it.notes || "No file attached"), onDelete: () => deleteRecord("questions", it.id) }, i);
     });
-  } catch (err) { contentArea.innerHTML = "Error: " + err.message; }
+  } catch (err) { empty("error_outline", "Error: " + esc(err.message)); }
 }
 
-// --- Helpers & Logic ---
-window.deleteRecord = async (col, id) => {
-  if (confirm("Delete this?")) {
-    await deleteDoc(doc(db, col, id));
-    if (currentView === "chapters") navigateToChapters();
-    else if (currentView === "dpps") navigateToDpps();
-    else navigateToQuestions();
-  }
-};
-
+const reload = () => ({ chapters: navigateToChapters, dpps: navigateToDpps, questions: navigateToQuestions }[currentView])();
+async function deleteRecord(col, id) {
+  if (!confirm("Delete this?")) return;
+  await deleteDoc(doc(db, col, id)); toast("Deleted"); reload();
+}
 btnBack.addEventListener("click", () => {
   if (currentView === "chapters") navigateToSubjects();
   else if (currentView === "dpps") navigateToChapters();
-  else navigateToQuestions();
+  else navigateToDpps();
 });
 
-function closeModal() { modalContainer.classList.add("hidden"); formModalCard.classList.add("hidden"); viewerModalCard.classList.add("hidden"); }
-document.getElementById("btn-modal-cancel").addEventListener("click", closeModal);
-document.getElementById("btn-close-viewer").addEventListener("click", closeModal);
+// ---------- Modals ----------
+function openCard(c) { modalContainer.classList.remove("hidden"); cards.forEach(x => x.classList.toggle("hidden", x !== c)); }
+function closeModal() { modalContainer.classList.add("hidden"); cards.forEach(x => x.classList.add("hidden")); crops = []; pages = []; }
+$("btn-modal-cancel").addEventListener("click", closeModal);
+$("btn-scan-cancel").addEventListener("click", closeModal);
+$("btn-close-viewer").addEventListener("click", closeModal);
+modalContainer.addEventListener("click", e => { if (e.target === modalContainer) closeModal(); });
+
+fabAdd.addEventListener("click", () => {
+  const isQ = currentView === "questions";
+  $("form-modal-title").textContent = isQ ? "Add Question" : currentView === "chapters" ? "Add Chapter" : "Add DPP";
+  $("input-label-text").textContent = isQ ? "Question Number" : "Name";
+  $("primary-input").type = isQ ? "number" : "text";
+  $("primary-input").value = isQ ? nextQNumber : "";
+  $("record-date").value = today(); $("question-notes").value = "";
+  $("solution-file-picker").value = ""; pendingFile = null;
+  $("selected-file-indicator").textContent = "No file selected (Max 15MB)";
+  $("question-file-fields").classList.toggle("hidden", !isQ);
+  modalError.textContent = ""; openCard($("form-modal-card"));
+});
+$("solution-file-picker").addEventListener("change", e => {
+  const f = e.target.files[0]; pendingFile = f || null;
+  $("selected-file-indicator").textContent = f ? f.name : "No file selected (Max 15MB)";
+});
+
+const toDataURL = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+
+$("btn-modal-submit").addEventListener("click", async () => {
+  const val = $("primary-input").value.trim(), date = $("record-date").value || today();
+  if (!val) { modalError.textContent = "Please fill in the field."; return; }
+  const btn = $("btn-modal-submit"); btn.disabled = true; modalError.textContent = "";
+  try {
+    const base = { userId: currentUser.uid, date };
+    if (currentView === "chapters") await addDoc(collection(db, "chapters"), { ...base, subject: selectedSubject, name: val });
+    else if (currentView === "dpps") await addDoc(collection(db, "dpps"), { ...base, chapterId: selectedChapterId, name: val });
+    else {
+      const data = { ...base, dppId: selectedDppId, number: +val, notes: $("question-notes").value.trim() };
+      if (pendingFile) {
+        if (pendingFile.size > 15 * 1024 * 1024) throw new Error("File is larger than 15MB.");
+        const url = pendingFile.type.startsWith("image/") ? await shrink(await loadImg(URL.createObjectURL(pendingFile))) : await toDataURL(pendingFile);
+        if (url.length > 1_400_000) throw new Error("Too big to store (Firestore limit ~1MB). Use a smaller file.");
+        data.fileDataStream = url; data.mimeType = pendingFile.type.startsWith("image/") ? "image/jpeg" : pendingFile.type;
+      }
+      await addDoc(collection(db, "questions"), data);
+    }
+    closeModal(); toast("Saved"); reload();
+  } catch (e) { modalError.textContent = e.message; }
+  btn.disabled = false;
+});
 
 async function openInlineFile(docId, title) {
-    modalContainer.classList.remove("hidden");
-    viewerModalCard.classList.remove("hidden");
-    document.getElementById("pdf-file-name").textContent = title;
-    const viewport = document.querySelector(".pdf-render-viewport");
-    viewport.innerHTML = "Loading...";
-    const snapshot = await getDocs(collection(db, "questions"));
-    const docData = snapshot.docs.find(d => d.id === docId);
-    if(docData) {
-        const data = docData.data();
-        viewport.innerHTML = data.mimeType === "application/pdf" ? `<iframe src="${data.fileDataStream}" width="100%" height="100%"></iframe>` : `<img src="${data.fileDataStream}" style="max-width:100%"/>`;
-    }
+  openCard($("viewer-modal-card")); $("pdf-file-name").textContent = title;
+  const vp = document.querySelector(".pdf-render-viewport"); vp.textContent = "Loading...";
+  const snap = await getDoc(doc(db, "questions", docId));   // fetch one doc, not the whole collection
+  if (!snap.exists()) { vp.textContent = "Not found"; return; }
+  const d = snap.data();
+  vp.innerHTML = d.mimeType === "application/pdf" ? `<iframe src="${d.fileDataStream}"></iframe>` : `<img src="${d.fileDataStream}">`;
 }
+
+// ---------- Image helpers ----------
+const loadImg = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+function shrink(src, maxW = 1400) {   // JPEG, stepped down until it fits Firestore's 1MB doc limit
+  const w0 = src.naturalWidth || src.width, h0 = src.naturalHeight || src.height;
+  let scale = Math.min(1, maxW / w0), q = 0.85, url;
+  for (let i = 0; i < 6; i++) {
+    const c = document.createElement("canvas"); c.width = Math.round(w0 * scale); c.height = Math.round(h0 * scale);
+    c.getContext("2d").drawImage(src, 0, 0, c.width, c.height);
+    url = c.toDataURL("image/jpeg", q);
+    if (url.length < 900_000) break; scale *= .8; q -= .05;
+  }
+  return url;
+}
+
+// ---------- AI question detection (in-browser OCR + smart layout) ----------
+let pages = [];   // {canvas, view}
+const scanBar = $("scan-bar"), scanStatus = $("scan-status");
+const progress = (p, msg) => { $("scan-progress").classList.remove("hidden"); scanBar.style.width = Math.round(p * 100) + "%"; scanStatus.textContent = msg; };
+
+$("btn-scan").addEventListener("click", () => {
+  crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
+  ["scan-progress", "scan-summary", "btn-scan-save", "btn-scan-add"].forEach(i => $(i).classList.add("hidden"));
+  $("scan-pick").classList.remove("hidden"); $("scan-file").value = ""; $("scan-cam").value = "";
+  openCard($("scan-modal-card"));
+});
+
+async function pagesFromFile(file, onPage) {
+  if (file.type === "application/pdf") {
+    const blob = await fetch("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js").then(r => r.blob());
+    pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p), base = page.getViewport({ scale: 1 }), vp = page.getViewport({ scale: Math.min(3, 2000 / base.width) });
+      const c = document.createElement("canvas"); c.width = vp.width; c.height = vp.height;
+      await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+      await onPage(c, `${file.name} · page ${p}/${pdf.numPages}`);
+    }
+  } else {
+    const img = await loadImg(URL.createObjectURL(file)), k = Math.min(1, 2600 / img.naturalWidth), c = document.createElement("canvas");
+    c.width = img.naturalWidth * k; c.height = img.naturalHeight * k; c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    await onPage(c, file.name);
+  }
+}
+
+// Clean up phone photos: greyscale + stretch contrast + upscale small images so OCR reads numbers reliably
+function prep(src) {
+  const s = src.width < 1600 ? 1600 / src.width : 1, c = document.createElement("canvas");
+  c.width = Math.round(src.width * s); c.height = Math.round(src.height * s);
+  const x = c.getContext("2d"); x.drawImage(src, 0, 0, c.width, c.height);
+  const im = x.getImageData(0, 0, c.width, c.height), d = im.data, hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i += 4) { const g = (d[i] * .299 + d[i + 1] * .587 + d[i + 2] * .114) | 0; d[i] = g; hist[g]++; }
+  const n = d.length / 4; let lo = 0, hi = 255, a = 0;
+  while (lo < 254 && (a += hist[lo]) < n * .02) lo++; a = 0;
+  while (hi > lo + 1 && (a += hist[hi]) < n * .02) hi--;
+  const k = 255 / Math.max(1, hi - lo);
+  for (let i = 0; i < d.length; i += 4) { const v = Math.max(0, Math.min(255, (d[i] - lo) * k)); d[i] = d[i + 1] = d[i + 2] = v; }
+  x.putImageData(im, 0, 0); return { c, s };
+}
+
+// Find "1.", "Q2)", "Question 3:" markers, keep the longest increasing run, split columns, crop between markers.
+function detectQuestions(lines, W, H) {
+  let cand = [];
+  for (const l of lines) {
+    const t = l.text.trim().replace(/^[|¦\[(]\s*/, "").replace(/^[lI](?=\s*[.)])/, "1");
+    const m = t.match(/^(?:Q(?:ue(?:stion)?)?\.?\s*(\d{1,3})\s*[.):\]]?|(\d{1,3})\s*[.):\]])/i);
+    if (m && l.bbox.x0 < W * .6 && (m[1] || m[2]) && l.text.trim().length > 2) cand.push({ n: +(m[1] || m[2]), x: l.bbox.x0, y: l.bbox.y0 });
+  }
+  if (!cand.length) return [];
+  const xs = [...cand].sort((a, b) => a.x - b.x), colX = [xs[0].x];
+  xs.forEach(c => { if (c.x - colX[colX.length - 1] > W * .25) colX.push(c.x); });
+  cand.forEach(c => c.col = colX.reduce((b, x, i) => Math.abs(c.x - x) < Math.abs(c.x - colX[b]) ? i : b, 0));
+  colX.forEach((_, ci) => {
+    const g = cand.filter(c => c.col === ci).map(c => c.x).sort((a, b) => a - b), med = g[g.length >> 1];
+    cand = cand.filter(c => c.col !== ci || Math.abs(c.x - med) < W * .05);
+  });
+  cand.sort((a, b) => a.col - b.col || a.y - b.y);
+  const best = cand.map(() => 1), prev = cand.map(() => -1);
+  cand.forEach((c, i) => { for (let j = 0; j < i; j++) if (cand[j].n < c.n && best[j] + 1 > best[i]) { best[i] = best[j] + 1; prev[i] = j; } });
+  let k = best.indexOf(Math.max(...best)); const keep = [];
+  for (; k >= 0; k = prev[k]) keep.unshift(cand[k]);
+  const pad = H * .008, out = [];
+  keep.forEach((q, i) => {
+    const next = keep[i + 1], sameCol = next && next.col === q.col;
+    const left = Math.max(0, q.x - W * .02), nc = colX[q.col + 1], right = nc !== undefined ? nc - W * .01 : W;
+    const inCol = lines.filter(l => l.bbox.x0 >= left && l.bbox.x0 < right && l.bbox.y0 >= q.y - 2);
+    const top = Math.max(0, q.y - pad);
+    const bottom = sameCol ? next.y - pad : Math.min(H, Math.max(...inCol.map(l => l.bbox.y1), q.y + H * .05) + pad);
+    out.push({ n: q.n, x: left, y: top, w: right - left, h: Math.max(20, bottom - top) });
+  });
+  return out;
+}
+
+const thumb = (c, w = 700) => { const t = document.createElement("canvas"), k = Math.min(1, w / c.width); t.width = c.width * k; t.height = c.height * k; t.getContext("2d").drawImage(c, 0, 0, t.width, t.height); return t.toDataURL("image/jpeg", .75); };
+function cropCanvas(c) {
+  const p = pages[c.page].canvas, o = document.createElement("canvas"); o.width = Math.round(c.w); o.height = Math.round(c.h);
+  o.getContext("2d").drawImage(p, c.x, c.y, c.w, c.h, 0, 0, o.width, o.height); return o;
+}
+const cropUrl = c => shrink(cropCanvas(c));
+
+async function runScan(files) {
+  if (!files.length) return;
+  crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
+  ["scan-summary", "btn-scan-save", "btn-scan-add"].forEach(i => $(i).classList.add("hidden"));
+  $("scan-pick").classList.add("hidden"); $("scan-live").classList.remove("hidden");
+  try {
+    progress(.03, "Waking up the AI engine…");
+    const worker = await Tesseract.createWorker("eng");
+    let count = 0;
+    for (const f of files) {
+      await pagesFromFile(f, async (canvas, label) => {
+        const pi = pages.push({ canvas, view: thumb(canvas, 900) }) - 1;
+        $("scan-live-img").src = pages[pi].view;
+        progress(Math.min(.92, .08 + count * .18), `Reading ${label}…`);
+        const { c, s } = prep(canvas);
+        const { data } = await worker.recognize(c);
+        const lines = data.lines || (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines));
+        detectQuestions(lines, c.width, c.height).forEach(r => crops.push({ n: r.n, page: pi, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s }));
+        count++; progress(Math.min(.95, .08 + count * .18), `${crops.length} question${crops.length === 1 ? "" : "s"} found so far…`);
+      });
+    }
+    await worker.terminate();
+    crops.forEach(c => c.url = cropUrl(c));
+    progress(1, "Done"); setTimeout(() => $("scan-progress").classList.add("hidden"), 500);
+    navigator.vibrate?.(30);
+    if (!crops.length) $("scan-error").textContent = "Couldn't find question numbers. Try a straighter, brighter shot — or tap Add missing to mark them yourself.";
+    renderCrops(); $("btn-scan-add").classList.remove("hidden");
+  } catch (err) { $("scan-error").textContent = "Scan failed: " + err.message; $("scan-pick").classList.remove("hidden"); $("scan-progress").classList.add("hidden"); }
+}
+$("scan-file").addEventListener("change", e => runScan([...e.target.files]));
+$("scan-cam").addEventListener("change", e => runScan([...e.target.files]));
+
+function renderCrops() {
+  crops.sort((a, b) => a.n - b.n);
+  const g = $("scan-results"); g.innerHTML = "";
+  crops.forEach((c, i) => {
+    const d = document.createElement("div"); d.className = "scan-item"; d.style.animationDelay = i * 40 + "ms";
+    d.innerHTML = `<img src="${c.url}"><span class="edit-tag"><span class="material-icons">crop</span>Adjust</span><div>Q<input type="number" inputmode="numeric" value="${c.n}"><button title="Remove"><span class="material-icons">delete</span></button></div>`;
+    d.querySelector("img").addEventListener("click", () => openEditor(c));
+    d.querySelector(".edit-tag").addEventListener("click", () => openEditor(c));
+    d.querySelector("input").addEventListener("change", e => { c.n = +e.target.value; renderCrops(); });
+    d.querySelector("button").addEventListener("click", () => { crops.splice(crops.indexOf(c), 1); renderCrops(); });
+    g.appendChild(d);
+  });
+  const nums = crops.map(c => c.n), missing = [];
+  if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) missing.push(n);
+  const sm = $("scan-summary"); sm.classList.toggle("hidden", !crops.length);
+  sm.innerHTML = `<span class="material-icons">${missing.length ? "info" : "check_circle"}</span><div><b>${crops.length} question${crops.length === 1 ? "" : "s"} detected</b>${missing.length ? `<br>Missing: Q${missing.join(", Q")} — tap <b>Add missing</b> to mark ${missing.length > 1 ? "them" : "it"}` : "<br>Numbers run in sequence — looks complete"}</div>`;
+  sm.classList.toggle("warn", missing.length > 0);
+  $("btn-scan-save").classList.toggle("hidden", !crops.length);
+  $("btn-scan-save").textContent = `Save ${crops.length} question${crops.length === 1 ? "" : "s"}`;
+}
+
+$("btn-scan-add").addEventListener("click", () => {
+  const nums = crops.map(c => c.n), miss = []; 
+  if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) { miss.push(n); break; }
+  const p = pages[pages.length - 1]; if (!p) return;
+  const c = { n: miss[0] || (nums.length ? Math.max(...nums) + 1 : 1), page: pages.length - 1, x: p.canvas.width * .04, y: p.canvas.height * .3, w: p.canvas.width * .92, h: p.canvas.height * .25 };
+  c.url = cropUrl(c); crops.push(c); renderCrops(); openEditor(c);
+});
+
+// ---------- Crop editor (drag handles, works with touch) ----------
+let edCrop = null;
+const edImg = $("ed-img"), edBox = $("ed-box");
+function openEditor(c) {
+  edCrop = c; $("ed-title").textContent = `Adjust Q${c.n}`;
+  openCard($("edit-card")); edImg.onload = place; edImg.src = pages[c.page].view; if (edImg.complete) place();
+  setTimeout(() => edBox.scrollIntoView({ block: "center" }), 80);
+}
+function place() {
+  const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width;
+  Object.assign(edBox.style, { left: edCrop.x * k + "px", top: edCrop.y * k + "px", width: edCrop.w * k + "px", height: edCrop.h * k + "px" });
+}
+edBox.querySelectorAll("b").forEach(hd => {
+  hd.addEventListener("pointerdown", e => {
+    e.preventDefault(); hd.setPointerCapture(e.pointerId);
+    const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width, s = { ...edCrop }, x0 = e.clientX, y0 = e.clientY, side = hd.dataset.h, MIN = 40;
+    const mv = ev => {
+      const dx = (ev.clientX - x0) / k, dy = (ev.clientY - y0) / k, c = edCrop;
+      if (side === "t") { c.y = Math.min(s.y + s.h - MIN, Math.max(0, s.y + dy)); c.h = s.y + s.h - c.y; }
+      if (side === "b") c.h = Math.min(p.height - s.y, Math.max(MIN, s.h + dy));
+      if (side === "l") { c.x = Math.min(s.x + s.w - MIN, Math.max(0, s.x + dx)); c.w = s.x + s.w - c.x; }
+      if (side === "r") c.w = Math.min(p.width - s.x, Math.max(MIN, s.w + dx));
+      place();
+    };
+    const up = () => { hd.removeEventListener("pointermove", mv); hd.removeEventListener("pointerup", up); hd.removeEventListener("pointercancel", up); };
+    hd.addEventListener("pointermove", mv); hd.addEventListener("pointerup", up); hd.addEventListener("pointercancel", up);
+  });
+});
+window.addEventListener("resize", () => { if (edCrop && !$("edit-card").classList.contains("hidden")) place(); });
+$("btn-ed-done").addEventListener("click", () => { edCrop.url = cropUrl(edCrop); openCard($("scan-modal-card")); renderCrops(); });
+// closeModal clears crops; keep scan sheet state when returning from editor (handled above via openCard)
+
+$("btn-scan-save").addEventListener("click", async () => {
+  const btn = $("btn-scan-save"); btn.disabled = true; btn.textContent = "Saving…";
+  try {
+    for (const c of crops) await addDoc(collection(db, "questions"), { userId: currentUser.uid, date: today(), dppId: selectedDppId, number: c.n, notes: "", fileDataStream: c.url, mimeType: "image/jpeg" });
+    const n = crops.length; closeModal(); navigator.vibrate?.(20); toast(`Saved ${n} questions`); navigateToQuestions();
+  } catch (err) { $("scan-error").textContent = err.message; renderCrops(); }
+  btn.disabled = false;
+});
