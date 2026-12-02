@@ -3,14 +3,17 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#6c5ce7">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1220" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>DPP Smart Tracker</title>
 <link rel="manifest" href="manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=4">
 <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -63,14 +66,16 @@
     <div class="sheet-grip"></div>
     <h3><span class="material-icons spark">auto_awesome</span> AI question cropper</h3>
     <div id="scan-pick">
-      <p class="hint">Upload a DPP PDF or photos, or snap pages with your camera. AI finds every question, crops it, and you can fine-tune before saving.</p>
+      <p class="hint">Upload a DPP PDF or photos, or snap pages with your camera. AI finds every question, numbers it and saves the picture for you.</p>
       <div class="pick-row">
-        <label class="pick-btn" for="scan-file"><span class="material-icons">upload_file</span>PDF / Photos</label>
-        <label class="pick-btn" for="scan-cam"><span class="material-icons">photo_camera</span>Camera</label>
+        <button type="button" class="pick-btn" id="pick-file"><span class="material-icons">upload_file</span>PDF / Photos</button>
+        <button type="button" class="pick-btn" id="pick-cam"><span class="material-icons">photo_camera</span>Camera</button>
       </div>
-      <input type="file" id="scan-file" accept="image/png,image/jpeg,application/pdf" multiple hidden>
-      <input type="file" id="scan-cam" accept="image/*" capture="environment" hidden>
+      <label class="opt"><input type="checkbox" id="opt-review"> Let me review &amp; adjust before saving</label>
+      <input type="file" id="scan-file" class="vh" accept="image/png,image/jpeg,application/pdf" multiple>
+      <input type="file" id="scan-cam" class="vh" accept="image/*" capture="environment">
     </div>
+    <div id="scan-done" class="done-state hidden"><span class="material-icons">check_circle</span><b id="done-text"></b></div>
     <div id="scan-progress" class="hidden">
       <div id="scan-live" class="scan-live"><img id="scan-live-img" alt=""><i class="scanline"></i></div>
       <div class="bar"><i id="scan-bar"></i></div><div id="scan-status" class="hint c"></div>
@@ -98,6 +103,6 @@
   </div>
 </div>
 <div id="toast" class="toast"></div>
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=4"></script>
 </body>
 </html>

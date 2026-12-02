@@ -1,5 +1,5 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut, initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, inMemoryPersistence, browserPopupRedirectResolver, signInWithRedirect, getRedirectResult } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
 import { getFirestore, collection, addDoc, query, where, getDocs, getDoc, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -11,12 +11,16 @@ const firebaseConfig = {
   appId: "1:907995170773:web:0434a35f0d65826fbe5f5c"
 };
 const app = initializeApp(firebaseConfig);
-const auth = getAuth(app), db = getFirestore(app), provider = new GoogleAuthProvider();
-const $ = id => document.getElementById(id);
+let auth;
+try { // survives browsers that block storage (Edge Tracking Prevention, Safari ITP)
+  auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, inMemoryPersistence], popupRedirectResolver: browserPopupRedirectResolver });
+} catch (e) { auth = getAuth(app); }
+const db = getFirestore(app), provider = new GoogleAuthProvider();
+const $ = id => document.getElementById(id) || document.createElement("div"); // a missing element can never crash the app
 
 let currentUser = null, currentView = "subjects";
 let selectedSubject = "", selectedChapterId = "", selectedChapterName = "", selectedDppId = "", selectedDppName = "";
-let nextQNumber = 1, pendingFile = null, crops = [];
+let existingNums = new Set(), nextQNumber = 1, pendingFile = null, crops = [];
 
 const contentArea = $("content-render-area"), currentTitle = $("current-title"), crumbs = $("crumbs");
 const btnBack = $("btn-back"), fabAdd = $("fab-add"), actionBar = $("action-bar");
@@ -29,7 +33,11 @@ const today = () => new Date().toISOString().slice(0, 10);
 const fmt = d => d ? new Date(d + "T00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
 
 // ---------- Auth ----------
-$("btn-login").addEventListener("click", () => signInWithPopup(auth, provider));
+getRedirectResult(auth).catch(() => {});
+$("btn-login").addEventListener("click", async () => {
+  try { await signInWithPopup(auth, provider); }
+  catch (e) { if (["auth/popup-blocked", "auth/popup-closed-by-user", "auth/cancelled-popup-request", "auth/operation-not-supported-in-this-environment"].includes(e.code) || /mobile|android|iphone/i.test(navigator.userAgent)) signInWithRedirect(auth, provider); else toast("Sign-in failed: " + e.message); }
+});
 $("btn-logout").addEventListener("click", () => signOut(auth));
 onAuthStateChanged(auth, user => {
   currentUser = user;
@@ -92,7 +100,7 @@ async function navigateToQuestions() {
   currentView = "questions"; setHeader(selectedDppName, `${selectedChapterName} › Solutions`, true, true, true); skeleton();
   try {
     const items = (await fetchList("questions", where("dppId", "==", selectedDppId))).sort((a, b) => (a.number || 0) - (b.number || 0));
-    nextQNumber = items.length ? Math.max(...items.map(q => +q.number || 0)) + 1 : 1;
+    existingNums = new Set(items.map(q => +q.number)); nextQNumber = items.length ? Math.max(...items.map(q => +q.number || 0)) + 1 : 1;
     if (!items.length) return empty("quiz", "No questions yet. Use the AI cropper or tap +.");
     contentArea.innerHTML = "";
     items.forEach((it, i) => {
@@ -193,7 +201,7 @@ const progress = (p, msg) => { $("scan-progress").classList.remove("hidden"); sc
 
 $("btn-scan").addEventListener("click", () => {
   crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
-  ["scan-progress", "scan-summary", "btn-scan-save", "btn-scan-add"].forEach(i => $(i).classList.add("hidden"));
+  ["scan-progress", "scan-summary", "btn-scan-save", "btn-scan-add", "scan-done"].forEach(i => $(i).classList.add("hidden"));
   $("scan-pick").classList.remove("hidden"); $("scan-file").value = ""; $("scan-cam").value = "";
   openCard($("scan-modal-card"));
 });
@@ -231,35 +239,38 @@ function prep(src) {
   x.putImageData(im, 0, 0); return { c, s };
 }
 
-// Find "1.", "Q2)", "Question 3:" markers, keep the longest increasing run, split columns, crop between markers.
-function detectQuestions(lines, W, H) {
-  let cand = [];
-  for (const l of lines) {
-    const t = l.text.trim().replace(/^[|¦\[(]\s*/, "").replace(/^[lI](?=\s*[.)])/, "1");
-    const m = t.match(/^(?:Q(?:ue(?:stion)?)?\.?\s*(\d{1,3})\s*[.):\]]?|(\d{1,3})\s*[.):\]])/i);
-    if (m && l.bbox.x0 < W * .6 && (m[1] || m[2]) && l.text.trim().length > 2) cand.push({ n: +(m[1] || m[2]), x: l.bbox.x0, y: l.bbox.y0 });
+// Finds question-number words ("1.", "Q2)", "Q.3"), groups them by left margin, and keeps the margin with the longest
+// 1,2,3… run (so MCQ options "(1) (2)…" and stray numbers are ignored). Handles 1- or 2-column pages.
+function detectQuestions(words, W, H) {
+  const cand = [];
+  for (const w of words) {
+    const t = w.text.trim().replace(/^[|¦]+/, "").replace(/^[lI](?=[.)]$)/, "1");
+    const m = t.match(/^(?:Q(?:ue)?\.?)?(\d{1,3})[.):]$/i) || t.match(/^Q\.?(\d{1,3})$/i);
+    if (m && w.bbox.x0 < W * .7) cand.push({ n: +m[1], x: w.bbox.x0, y: w.bbox.y0 });
   }
   if (!cand.length) return [];
-  const xs = [...cand].sort((a, b) => a.x - b.x), colX = [xs[0].x];
-  xs.forEach(c => { if (c.x - colX[colX.length - 1] > W * .25) colX.push(c.x); });
-  cand.forEach(c => c.col = colX.reduce((b, x, i) => Math.abs(c.x - x) < Math.abs(c.x - colX[b]) ? i : b, 0));
-  colX.forEach((_, ci) => {
-    const g = cand.filter(c => c.col === ci).map(c => c.x).sort((a, b) => a - b), med = g[g.length >> 1];
-    cand = cand.filter(c => c.col !== ci || Math.abs(c.x - med) < W * .05);
+  cand.sort((a, b) => a.x - b.x);
+  const groups = []; cand.forEach(c => { const g = groups[groups.length - 1]; if (g && c.x - g.x1 < W * .025) { g.items.push(c); g.x1 = c.x; } else groups.push({ items: [c], x1: c.x }); });
+  groups.forEach(g => {
+    g.items.sort((a, b) => a.y - b.y); g.x = g.items.reduce((s, c) => s + c.x, 0) / g.items.length;
+    const best = g.items.map(() => 1), prev = g.items.map(() => -1);
+    g.items.forEach((c, i) => { for (let j = 0; j < i; j++) if (g.items[j].n < c.n && best[j] + 1 > best[i]) { best[i] = best[j] + 1; prev[i] = j; } });
+    let k = best.indexOf(Math.max(...best)); g.keep = []; g.score = best[k];
+    for (; k >= 0; k = prev[k]) g.keep.unshift(g.items[k]);
   });
-  cand.sort((a, b) => a.col - b.col || a.y - b.y);
-  const best = cand.map(() => 1), prev = cand.map(() => -1);
-  cand.forEach((c, i) => { for (let j = 0; j < i; j++) if (cand[j].n < c.n && best[j] + 1 > best[i]) { best[i] = best[j] + 1; prev[i] = j; } });
-  let k = best.indexOf(Math.max(...best)); const keep = [];
-  for (; k >= 0; k = prev[k]) keep.unshift(cand[k]);
-  const pad = H * .008, out = [];
-  keep.forEach((q, i) => {
-    const next = keep[i + 1], sameCol = next && next.col === q.col;
-    const left = Math.max(0, q.x - W * .02), nc = colX[q.col + 1], right = nc !== undefined ? nc - W * .01 : W;
-    const inCol = lines.filter(l => l.bbox.x0 >= left && l.bbox.x0 < right && l.bbox.y0 >= q.y - 2);
-    const top = Math.max(0, q.y - pad);
-    const bottom = sameCol ? next.y - pad : Math.min(H, Math.max(...inCol.map(l => l.bbox.y1), q.y + H * .05) + pad);
-    out.push({ n: q.n, x: left, y: top, w: right - left, h: Math.max(20, bottom - top) });
+  const top = groups.reduce((a, b) => b.score > a.score || (b.score === a.score && b.x < a.x) ? b : a);
+  const cols = [top];
+  groups.forEach(g => { if (g !== top && g.score >= Math.max(2, top.score * .5) && cols.every(c => Math.abs(c.x - g.x) > W * .3)) cols.push(g); });
+  cols.sort((a, b) => a.x - b.x);
+  const pad = H * .006, out = [];
+  cols.forEach((col, ci) => {
+    const left = Math.max(0, col.x - W * .02), right = cols[ci + 1] ? cols[ci + 1].x - W * .01 : W;
+    col.keep.forEach((q, i) => {
+      const nx = col.keep[i + 1], t = Math.max(0, q.y - pad);
+      const inCol = words.filter(w => w.bbox.x0 >= left && w.bbox.x0 < right && w.bbox.y0 >= q.y - 2);
+      const bottom = nx ? nx.y - pad : Math.min(H, Math.max(q.y + H * .04, ...inCol.map(w => w.bbox.y1)) + pad);
+      out.push({ n: q.n, x: left, y: t, w: right - left, h: Math.max(20, bottom - t) });
+    });
   });
   return out;
 }
@@ -271,37 +282,58 @@ function cropCanvas(c) {
 }
 const cropUrl = c => shrink(cropCanvas(c));
 
+const picks = () => { $("pick-file").onclick = () => $("scan-file").click(); $("pick-cam").onclick = () => $("scan-cam").click(); };
+picks();
+const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
+
 async function runScan(files) {
   if (!files.length) return;
   crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
-  ["scan-summary", "btn-scan-save", "btn-scan-add"].forEach(i => $(i).classList.add("hidden"));
+  ["scan-summary", "btn-scan-save", "btn-scan-add", "scan-done"].forEach(i => $(i).classList.add("hidden"));
   $("scan-pick").classList.add("hidden"); $("scan-live").classList.remove("hidden");
+  let sch;
   try {
-    progress(.03, "Waking up the AI engine…");
-    const worker = await Tesseract.createWorker("eng");
-    let count = 0;
+    progress(.04, "Starting AI engine…");
+    sch = Tesseract.createScheduler();
+    const nW = navigator.hardwareConcurrency > 4 ? 3 : 2;   // parallel workers = faster
+    await Promise.all(Array.from({ length: nW }, async () => sch.addWorker(await Tesseract.createWorker("eng"))));
+    const jobs = []; let rendered = 0, read = 0;
     for (const f of files) {
       await pagesFromFile(f, async (canvas, label) => {
         const pi = pages.push({ canvas, view: thumb(canvas, 900) }) - 1;
-        $("scan-live-img").src = pages[pi].view;
-        progress(Math.min(.92, .08 + count * .18), `Reading ${label}…`);
+        $("scan-live-img").src = pages[pi].view; rendered++;
         const { c, s } = prep(canvas);
-        const { data } = await worker.recognize(c);
-        const lines = data.lines || (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines));
-        detectQuestions(lines, c.width, c.height).forEach(r => crops.push({ n: r.n, page: pi, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s }));
-        count++; progress(Math.min(.95, .08 + count * .18), `${crops.length} question${crops.length === 1 ? "" : "s"} found so far…`);
+        jobs.push(sch.addJob("recognize", c).then(({ data }) => {
+          detectQuestions(wordsOf(data), c.width, c.height).forEach(r => crops.push({ n: r.n, page: pi, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s }));
+          read++; progress(.1 + .85 * read / Math.max(rendered, read + 1), `Page ${read} read · ${crops.length} question${crops.length === 1 ? "" : "s"} found`);
+        }));
+        progress(.1, `Preparing ${label}…`);
       });
     }
-    await worker.terminate();
-    crops.forEach(c => c.url = cropUrl(c));
-    progress(1, "Done"); setTimeout(() => $("scan-progress").classList.add("hidden"), 500);
-    navigator.vibrate?.(30);
-    if (!crops.length) $("scan-error").textContent = "Couldn't find question numbers. Try a straighter, brighter shot — or tap Add missing to mark them yourself.";
-    renderCrops(); $("btn-scan-add").classList.remove("hidden");
-  } catch (err) { $("scan-error").textContent = "Scan failed: " + err.message; $("scan-pick").classList.remove("hidden"); $("scan-progress").classList.add("hidden"); }
+    await Promise.all(jobs); await sch.terminate();
+    const seen = new Set(); crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));   // one picture per question number
+    crops.sort((a, b) => a.n - b.n); crops.forEach(c => c.url = cropUrl(c));
+    progress(1, "Done"); navigator.vibrate?.(30);
+    if (!crops.length) { $("scan-error").textContent = "No question numbers found. Try a brighter, straighter photo — or choose review mode and tap Add missing."; $("scan-pick").classList.remove("hidden"); $("scan-progress").classList.add("hidden"); return; }
+    if ($("opt-review").checked) { $("scan-progress").classList.add("hidden"); renderCrops(); $("btn-scan-add").classList.remove("hidden"); }
+    else await saveCrops();
+  } catch (err) { try { sch && sch.terminate(); } catch (e) {} $("scan-error").textContent = "Scan failed: " + err.message; $("scan-pick").classList.remove("hidden"); $("scan-progress").classList.add("hidden"); }
 }
 $("scan-file").addEventListener("change", e => runScan([...e.target.files]));
 $("scan-cam").addEventListener("change", e => runScan([...e.target.files]));
+
+async function saveCrops() {
+  const todo = crops.filter(c => !existingNums.has(c.n)), skipped = crops.length - todo.length;
+  $("scan-progress").classList.remove("hidden"); $("btn-scan-save").classList.add("hidden");
+  for (let i = 0; i < todo.length; i += 6) {
+    progress(.5 + .5 * i / todo.length, `Saving questions ${i + 1}–${Math.min(todo.length, i + 6)} of ${todo.length}…`);
+    await Promise.all(todo.slice(i, i + 6).map(c => addDoc(collection(db, "questions"), { userId: currentUser.uid, date: today(), dppId: selectedDppId, number: c.n, notes: "", fileDataStream: c.url || cropUrl(c), mimeType: "image/jpeg" })));
+  }
+  $("scan-progress").classList.add("hidden"); $("scan-results").innerHTML = ""; $("scan-summary").classList.add("hidden"); $("btn-scan-add").classList.add("hidden");
+  $("done-text").textContent = `${todo.length} question${todo.length === 1 ? "" : "s"} added` + (skipped ? ` · ${skipped} already saved` : "");
+  $("scan-done").classList.remove("hidden"); navigator.vibrate?.([20, 40, 20]);
+  setTimeout(() => { closeModal(); navigateToQuestions(); }, 1400);
+}
 
 function renderCrops() {
   crops.sort((a, b) => a.n - b.n);
@@ -365,10 +397,7 @@ $("btn-ed-done").addEventListener("click", () => { edCrop.url = cropUrl(edCrop);
 // closeModal clears crops; keep scan sheet state when returning from editor (handled above via openCard)
 
 $("btn-scan-save").addEventListener("click", async () => {
-  const btn = $("btn-scan-save"); btn.disabled = true; btn.textContent = "Saving…";
-  try {
-    for (const c of crops) await addDoc(collection(db, "questions"), { userId: currentUser.uid, date: today(), dppId: selectedDppId, number: c.n, notes: "", fileDataStream: c.url, mimeType: "image/jpeg" });
-    const n = crops.length; closeModal(); navigator.vibrate?.(20); toast(`Saved ${n} questions`); navigateToQuestions();
-  } catch (err) { $("scan-error").textContent = err.message; renderCrops(); }
+  const btn = $("btn-scan-save"); btn.disabled = true;
+  try { await saveCrops(); } catch (err) { $("scan-error").textContent = err.message; renderCrops(); }
   btn.disabled = false;
 });
