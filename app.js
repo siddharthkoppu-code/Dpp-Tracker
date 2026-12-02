@@ -12,11 +12,11 @@ const firebaseConfig = {
 };
 const app = initializeApp(firebaseConfig);
 let auth;
-try {
+try { // survives browsers that block storage (Edge Tracking Prevention, Safari ITP)
   auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, inMemoryPersistence], popupRedirectResolver: browserPopupRedirectResolver });
 } catch (e) { auth = getAuth(app); }
 const db = getFirestore(app), provider = new GoogleAuthProvider();
-const $ = id => document.getElementById(id) || document.createElement("div");
+const $ = id => document.getElementById(id) || document.createElement("div"); // a missing element can never crash the app
 
 let currentUser = null, currentView = "subjects";
 let selectedSubject = "", selectedChapterId = "", selectedChapterName = "", selectedDppId = "", selectedDppName = "";
@@ -174,7 +174,7 @@ $("btn-modal-submit").addEventListener("click", async () => {
 async function openInlineFile(docId, title) {
   openCard($("viewer-modal-card")); $("pdf-file-name").textContent = title;
   const vp = document.querySelector(".pdf-render-viewport"); vp.textContent = "Loading...";
-  const snap = await getDoc(doc(db, "questions", docId));
+  const snap = await getDoc(doc(db, "questions", docId));   // fetch one doc, not the whole collection
   if (!snap.exists()) { vp.textContent = "Not found"; return; }
   const d = snap.data();
   vp.innerHTML = d.mimeType === "application/pdf" ? `<iframe src="${d.fileDataStream}"></iframe>` : `<img src="${d.fileDataStream}">`;
@@ -182,7 +182,7 @@ async function openInlineFile(docId, title) {
 
 // ---------- Image helpers ----------
 const loadImg = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
-function shrink(src, maxW = 1400) {
+function shrink(src, maxW = 1400) {   // JPEG, stepped down until it fits Firestore's 1MB doc limit
   const w0 = src.naturalWidth || src.width, h0 = src.naturalHeight || src.height;
   let scale = Math.min(1, maxW / w0), q = 0.85, url;
   for (let i = 0; i < 6; i++) {
@@ -194,27 +194,14 @@ function shrink(src, maxW = 1400) {
   return url;
 }
 
-function rotateCanvas(src, deg) {
-  const rad = (deg * Math.PI) / 180;
-  const swap = deg % 180 !== 0;
-  const c = document.createElement("canvas");
-  c.width = swap ? src.height : src.width;
-  c.height = swap ? src.width : src.height;
-  const ctx = c.getContext("2d");
-  ctx.translate(c.width / 2, c.height / 2);
-  ctx.rotate(rad);
-  ctx.drawImage(src, -src.width / 2, -src.height / 2);
-  return c;
-}
-
-// ---------- AI question detection (Multi-orientation + Handwritten & Printed OCR) ----------
+// ---------- AI question detection (in-browser OCR + smart layout) ----------
 let pages = [];   // {canvas, view}
 const scanBar = $("scan-bar"), scanStatus = $("scan-status");
 const progress = (p, msg) => { $("scan-progress").classList.remove("hidden"); scanBar.style.width = Math.round(p * 100) + "%"; scanStatus.textContent = msg; };
 
 $("btn-scan").addEventListener("click", () => {
   crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
-  ["scan-progress", "scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
+  ["scan-progress", "scan-summary", "btn-scan-save", "btn-scan-add", "scan-done"].forEach(i => $(i).classList.add("hidden"));
   $("scan-pick").classList.remove("hidden"); $("scan-file").value = ""; $("scan-cam").value = "";
   openCard($("scan-modal-card"));
 });
@@ -228,127 +215,61 @@ async function pagesFromFile(file, onPage) {
       const page = await pdf.getPage(p), base = page.getViewport({ scale: 1 }), vp = page.getViewport({ scale: Math.min(3, 2000 / base.width) });
       const c = document.createElement("canvas"); c.width = vp.width; c.height = vp.height;
       await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
-      await onPage(c, `${file.name} · page ${p}/${pdf.numPages}`, true);
+      await onPage(c, `${file.name} · page ${p}/${pdf.numPages}`);
     }
   } else {
-    const img = await loadImg(URL.createObjectURL(file)), k = Math.min(1, 2400 / Math.max(img.naturalWidth, img.naturalHeight)), c = document.createElement("canvas");
-    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k); c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-    await onPage(c, file.name, false);
+    const img = await loadImg(URL.createObjectURL(file)), k = Math.min(1, 2600 / img.naturalWidth), c = document.createElement("canvas");
+    c.width = img.naturalWidth * k; c.height = img.naturalHeight * k; c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    await onPage(c, file.name);
   }
 }
 
-// Enhanced preprocessing for both printed DPPs and lined/handwritten notebook photos
+// Clean up phone photos: greyscale + stretch contrast + upscale small images so OCR reads numbers reliably
 function prep(src) {
-  const maxDim = Math.max(src.width, src.height);
-  const s = maxDim < 1800 ? 1800 / maxDim : 1;
-  const c = document.createElement("canvas");
+  const s = src.width < 1600 ? 1600 / src.width : 1, c = document.createElement("canvas");
   c.width = Math.round(src.width * s); c.height = Math.round(src.height * s);
   const x = c.getContext("2d"); x.drawImage(src, 0, 0, c.width, c.height);
   const im = x.getImageData(0, 0, c.width, c.height), d = im.data, hist = new Uint32Array(256);
-  for (let i = 0; i < d.length; i += 4) {
-    // Boost blue/dark ink contrast against warm/lined notebook backgrounds
-    const g = Math.max(0, Math.min(255, (d[i] * 0.35 + d[i + 1] * 0.45 + d[i + 2] * 0.20) | 0));
-    d[i] = g; hist[g]++;
-  }
+  for (let i = 0; i < d.length; i += 4) { const g = (d[i] * .299 + d[i + 1] * .587 + d[i + 2] * .114) | 0; d[i] = g; hist[g]++; }
   const n = d.length / 4; let lo = 0, hi = 255, a = 0;
-  while (lo < 254 && (a += hist[lo]) < n * 0.015) lo++; a = 0;
-  while (hi > lo + 1 && (a += hist[hi]) < n * 0.05) hi--;
+  while (lo < 254 && (a += hist[lo]) < n * .02) lo++; a = 0;
+  while (hi > lo + 1 && (a += hist[hi]) < n * .02) hi--;
   const k = 255 / Math.max(1, hi - lo);
-  for (let i = 0; i < d.length; i += 4) {
-    let v = (d[i] - lo) * k;
-    // Soft S-curve contrast boost to make faint handwriting crisp without destroying strokes
-    v = v < 128 ? (v * v) / 128 : 255 - ((255 - v) * (255 - v)) / 128;
-    v = Math.max(0, Math.min(255, v));
-    d[i] = d[i + 1] = d[i + 2] = v;
-  }
+  for (let i = 0; i < d.length; i += 4) { const v = Math.max(0, Math.min(255, (d[i] - lo) * k)); d[i] = d[i + 1] = d[i + 2] = v; }
   x.putImageData(im, 0, 0); return { c, s };
 }
 
-// Parses question numbers from both printed ("1.", "Q2)", "Q.3") and handwritten margin labels ("8.", "9.", "1o.", "q9")
-function parseQNum(raw) {
-  let t = raw.trim()
-    .replace(/^[|¦\/[\]()]+/, "")
-    .replace(/[\]]+$/, "");
-  // Common handwritten OCR substitutions before punctuation
-  t = t
-    .replace(/^[lI|](?=[.):\s]|$)/, "1")
-    .replace(/^1[oO](?=[.):]|$)/, "10")
-    .replace(/^[oO](?=[.):]|$)/, "0")
-    .replace(/^[qQg](?=[.\s]?\d)/, "Q");
-
-  const m = t.match(/^(?:Q(?:ue)?\.?\s*)?(\d{1,3})[.):\-]$/i)
-         || t.match(/^Q\.?\s*(\d{1,3})$/i)
-         || t.match(/^\(?(\d{1,3})\)$/);
-  if (!m) return null;
-  const num = +m[1];
-  return (num >= 1 && num <= 250) ? num : null;
-}
-
+// Finds question-number words ("1.", "Q2)", "Q.3"), groups them by left margin, and keeps the margin with the longest
+// 1,2,3… run (so MCQ options "(1) (2)…" and stray numbers are ignored). Handles 1- or 2-column pages.
 function detectQuestions(words, W, H) {
   const cand = [];
   for (const w of words) {
-    const n = parseQNum(w.text);
-    // Allow left margin up to 75% width (supports 2-column layouts and wide notebook margins)
-    if (n !== null && w.bbox.x0 < W * 0.75) {
-      cand.push({ n, x: w.bbox.x0, y: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
-    }
+    const t = w.text.trim().replace(/^[|¦]+/, "").replace(/^[lI](?=[.)]$)/, "1");
+    const m = t.match(/^(?:Q(?:ue)?\.?)?(\d{1,3})[.):]$/i) || t.match(/^Q\.?(\d{1,3})$/i);
+    if (m && w.bbox.x0 < W * .7) cand.push({ n: +m[1], x: w.bbox.x0, y: w.bbox.y0 });
   }
   if (!cand.length) return [];
-
   cand.sort((a, b) => a.x - b.x);
-  // Group candidates that share a vertical margin column (5% tolerance for handwritten drift)
-  const groups = [];
-  cand.forEach(c => {
-    const g = groups[groups.length - 1];
-    if (g && c.x - g.x1 < W * 0.055) {
-      g.items.push(c);
-      g.x1 = Math.max(g.x1, c.x);
-    } else {
-      groups.push({ items: [c], x1: c.x });
-    }
-  });
-
+  const groups = []; cand.forEach(c => { const g = groups[groups.length - 1]; if (g && c.x - g.x1 < W * .025) { g.items.push(c); g.x1 = c.x; } else groups.push({ items: [c], x1: c.x }); });
   groups.forEach(g => {
-    g.items.sort((a, b) => a.y - b.y);
-    g.x = g.items.reduce((s, c) => s + c.x, 0) / g.items.length;
+    g.items.sort((a, b) => a.y - b.y); g.x = g.items.reduce((s, c) => s + c.x, 0) / g.items.length;
     const best = g.items.map(() => 1), prev = g.items.map(() => -1);
-    g.items.forEach((c, i) => {
-      for (let j = 0; j < i; j++) {
-        // Strictly increasing question numbers with reasonable step gap (e.g. 8 -> 9 -> 10, or 8 -> 10)
-        const diff = c.n - g.items[j].n;
-        if (diff >= 1 && diff <= 5 && best[j] + 1 > best[i]) {
-          best[i] = best[j] + 1;
-          prev[i] = j;
-        }
-      }
-    });
-    let k = best.indexOf(Math.max(...best));
-    g.keep = [];
-    g.score = best[k];
+    g.items.forEach((c, i) => { for (let j = 0; j < i; j++) if (g.items[j].n < c.n && best[j] + 1 > best[i]) { best[i] = best[j] + 1; prev[i] = j; } });
+    let k = best.indexOf(Math.max(...best)); g.keep = []; g.score = best[k];
     for (; k >= 0; k = prev[k]) g.keep.unshift(g.items[k]);
   });
-
   const top = groups.reduce((a, b) => b.score > a.score || (b.score === a.score && b.x < a.x) ? b : a);
   const cols = [top];
-  groups.forEach(g => {
-    if (g !== top && g.score >= Math.max(2, top.score * 0.5) && cols.every(c => Math.abs(c.x - g.x) > W * 0.3)) {
-      cols.push(g);
-    }
-  });
+  groups.forEach(g => { if (g !== top && g.score >= Math.max(2, top.score * .5) && cols.every(c => Math.abs(c.x - g.x) > W * .3)) cols.push(g); });
   cols.sort((a, b) => a.x - b.x);
-
-  const pad = H * 0.012, out = [];
+  const pad = H * .006, out = [];
   cols.forEach((col, ci) => {
-    const left = Math.max(0, col.x - W * 0.03);
-    const right = cols[ci + 1] ? cols[ci + 1].x - W * 0.01 : W;
+    const left = Math.max(0, col.x - W * .02), right = cols[ci + 1] ? cols[ci + 1].x - W * .01 : W;
     col.keep.forEach((q, i) => {
-      const nx = col.keep[i + 1];
-      const t = Math.max(0, q.y - pad);
-      const inCol = words.filter(w => w.bbox.x0 >= left && w.bbox.x0 < right && w.bbox.y0 >= q.y - 4);
-      const bottom = nx
-        ? Math.max(t + 30, nx.y - pad)
-        : Math.min(H, Math.max(q.y + H * 0.06, ...inCol.map(w => w.bbox.y1)) + pad);
-      out.push({ n: q.n, x: left, y: t, w: right - left, h: Math.max(30, bottom - t) });
+      const nx = col.keep[i + 1], t = Math.max(0, q.y - pad);
+      const inCol = words.filter(w => w.bbox.x0 >= left && w.bbox.x0 < right && w.bbox.y0 >= q.y - 2);
+      const bottom = nx ? nx.y - pad : Math.min(H, Math.max(q.y + H * .04, ...inCol.map(w => w.bbox.y1)) + pad);
+      out.push({ n: q.n, x: left, y: t, w: right - left, h: Math.max(20, bottom - t) });
     });
   });
   return out;
@@ -365,147 +286,41 @@ const picks = () => { $("pick-file").onclick = () => $("scan-file").click(); $("
 picks();
 const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
 
-// Recognizes a single page, automatically testing 90°/270°/180° rotations if 0° yields < 2 sequential questions!
-async function recognizePageSmart(sch, baseCanvas, isPdf, pageIdx, label) {
-  // Phone camera/landscape photos of portrait notebooks are very often rotated 90° or 270°
-  const angles = isPdf ? [0] : (baseCanvas.width > baseCanvas.height ? [0, 90, 270, 180] : [0, 270, 90, 180]);
-  let bestResult = { angle: 0, canvas: baseCanvas, rects: [], score: -1 };
-
-  for (let ai = 0; ai < angles.length; ai++) {
-    const deg = angles[ai];
-    const candCanvas = deg === 0 ? baseCanvas : rotateCanvas(baseCanvas, deg);
-    if (ai > 0) {
-      $("scan-live-img").src = thumb(candCanvas, 900);
-      progress(0.15 + 0.65 * (ai / angles.length), `Checking orientation (${deg}°) on ${label}…`);
-    }
-    const { c, s } = prep(candCanvas);
-    const { data } = await sch.addJob("recognize", c);
-    const rects = detectQuestions(wordsOf(data), c.width, c.height).map(r => ({
-      n: r.n, page: pageIdx, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
-    }));
-
-    // Score orientation by number of sequential questions found + OCR confidence
-    const seqBonus = rects.length >= 2 ? 10 : 0;
-    const score = rects.length * 5 + seqBonus + (data.confidence || 0) * 0.05;
-    if (score > bestResult.score) {
-      bestResult = { angle: deg, canvas: candCanvas, rects, score };
-    }
-    // Stop early if we found a clear sequence of 2+ questions
-    if (rects.length >= 2) break;
-  }
-
-  pages[pageIdx] = { canvas: bestResult.canvas, view: thumb(bestResult.canvas, 900) };
-  $("scan-live-img").src = pages[pageIdx].view;
-  return bestResult.rects;
-}
-
 async function runScan(files) {
   if (!files.length) return;
   crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
-  ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
+  ["scan-summary", "btn-scan-save", "btn-scan-add", "scan-done"].forEach(i => $(i).classList.add("hidden"));
   $("scan-pick").classList.add("hidden"); $("scan-live").classList.remove("hidden");
   let sch;
   try {
-    progress(0.05, "Starting AI engine…");
+    progress(.04, "Starting AI engine…");
     sch = Tesseract.createScheduler();
-    const nW = navigator.hardwareConcurrency > 4 ? 3 : 2;
-    await Promise.all(Array.from({ length: nW }, async () => {
-      const w = await Tesseract.createWorker("eng");
-      await w.setParameters({ tessedit_pageseg_mode: "3" }); // Fully automatic page segmentation
-      sch.addWorker(w);
-    }));
-
-    const rawPages = [];
+    const nW = navigator.hardwareConcurrency > 4 ? 3 : 2;   // parallel workers = faster
+    await Promise.all(Array.from({ length: nW }, async () => sch.addWorker(await Tesseract.createWorker("eng"))));
+    const jobs = []; let rendered = 0, read = 0;
     for (const f of files) {
-      await pagesFromFile(f, async (canvas, label, isPdf) => {
+      await pagesFromFile(f, async (canvas, label) => {
         const pi = pages.push({ canvas, view: thumb(canvas, 900) }) - 1;
-        rawPages.push({ canvas, label, isPdf, pi });
-        if (pi === 0) $("scan-live-img").src = pages[0].view;
-        progress(0.12, `Loaded ${label}…`);
+        $("scan-live-img").src = pages[pi].view; rendered++;
+        const { c, s } = prep(canvas);
+        jobs.push(sch.addJob("recognize", c).then(({ data }) => {
+          detectQuestions(wordsOf(data), c.width, c.height).forEach(r => crops.push({ n: r.n, page: pi, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s }));
+          read++; progress(.1 + .85 * read / Math.max(rendered, read + 1), `Page ${read} read · ${crops.length} question${crops.length === 1 ? "" : "s"} found`);
+        }));
+        progress(.1, `Preparing ${label}…`);
       });
     }
-
-    for (let i = 0; i < rawPages.length; i++) {
-      const rp = rawPages[i];
-      progress(0.15 + 0.75 * (i / rawPages.length), `Scanning ${rp.label}…`);
-      const found = await recognizePageSmart(sch, rp.canvas, rp.isPdf, rp.pi, rp.label);
-      crops.push(...found);
-    }
-
-    await sch.terminate();
-    const seen = new Set();
-    crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
-    crops.sort((a, b) => a.n - b.n);
-    crops.forEach(c => c.url = cropUrl(c));
+    await Promise.all(jobs); await sch.terminate();
+    const seen = new Set(); crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));   // one picture per question number
+    crops.sort((a, b) => a.n - b.n); crops.forEach(c => c.url = cropUrl(c));
     progress(1, "Done"); navigator.vibrate?.(30);
-
-    $("scan-progress").classList.add("hidden");
-    if (!crops.length) {
-      $("scan-error").textContent = "Couldn't auto-detect question numbers. Tap '+ Add missing' below to crop manually, or 'Rotate & Re-scan'.";
-      $("btn-scan-add").classList.remove("hidden");
-      $("btn-scan-rescan").classList.remove("hidden");
-      return;
-    }
-
-    if ($("opt-review").checked) {
-      renderCrops();
-      $("btn-scan-add").classList.remove("hidden");
-      $("btn-scan-rescan").classList.remove("hidden");
-    } else {
-      await saveCrops();
-    }
-  } catch (err) {
-    try { sch && sch.terminate(); } catch (e) {}
-    $("scan-error").textContent = "Scan failed: " + err.message;
-    $("scan-pick").classList.remove("hidden");
-    $("scan-progress").classList.add("hidden");
-  }
+    if (!crops.length) { $("scan-error").textContent = "No question numbers found. Try a brighter, straighter photo — or choose review mode and tap Add missing."; $("scan-pick").classList.remove("hidden"); $("scan-progress").classList.add("hidden"); return; }
+    if ($("opt-review").checked) { $("scan-progress").classList.add("hidden"); renderCrops(); $("btn-scan-add").classList.remove("hidden"); }
+    else await saveCrops();
+  } catch (err) { try { sch && sch.terminate(); } catch (e) {} $("scan-error").textContent = "Scan failed: " + err.message; $("scan-pick").classList.remove("hidden"); $("scan-progress").classList.add("hidden"); }
 }
 $("scan-file").addEventListener("change", e => runScan([...e.target.files]));
 $("scan-cam").addEventListener("change", e => runScan([...e.target.files]));
-
-// Manual 90° rotate & re-scan button if user wants to override orientation
-$("btn-scan-rescan").addEventListener("click", async () => {
-  if (!pages.length) return;
-  $("scan-error").textContent = "";
-  ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan"].forEach(i => $(i).classList.add("hidden"));
-  $("scan-results").innerHTML = "";
-  progress(0.1, "Rotating 90° & re-scanning…");
-  let sch;
-  try {
-    sch = Tesseract.createScheduler();
-    await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")].map(async p => sch.addWorker(await p)));
-    crops = [];
-    for (let i = 0; i < pages.length; i++) {
-      const rot = rotateCanvas(pages[i].canvas, 90);
-      pages[i] = { canvas: rot, view: thumb(rot, 900) };
-      $("scan-live-img").src = pages[i].view;
-      const { c, s } = prep(rot);
-      const { data } = await sch.addJob("recognize", c);
-      detectQuestions(wordsOf(data), c.width, c.height).forEach(r => crops.push({
-        n: r.n, page: i, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
-      }));
-      progress(0.2 + 0.7 * ((i + 1) / pages.length), `Scanned rotated page ${i + 1}/${pages.length}…`);
-    }
-    await sch.terminate();
-    const seen = new Set();
-    crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
-    crops.sort((a, b) => a.n - b.n);
-    crops.forEach(c => c.url = cropUrl(c));
-    $("scan-progress").classList.add("hidden");
-    $("btn-scan-add").classList.remove("hidden");
-    $("btn-scan-rescan").classList.remove("hidden");
-    if (!crops.length) {
-      $("scan-error").textContent = "Still no numbers found at this angle. Tap 'Rotate & Re-scan' again or '+ Add missing' to crop manually.";
-    } else {
-      renderCrops();
-    }
-  } catch (err) {
-    try { sch && sch.terminate(); } catch (e) {}
-    $("scan-progress").classList.add("hidden");
-    $("scan-error").textContent = "Rotate failed: " + err.message;
-  }
-});
 
 async function saveCrops() {
   const todo = crops.filter(c => !existingNums.has(c.n)), skipped = crops.length - todo.length;
@@ -514,7 +329,7 @@ async function saveCrops() {
     progress(.5 + .5 * i / todo.length, `Saving questions ${i + 1}–${Math.min(todo.length, i + 6)} of ${todo.length}…`);
     await Promise.all(todo.slice(i, i + 6).map(c => addDoc(collection(db, "questions"), { userId: currentUser.uid, date: today(), dppId: selectedDppId, number: c.n, notes: "", fileDataStream: c.url || cropUrl(c), mimeType: "image/jpeg" })));
   }
-  $("scan-progress").classList.add("hidden"); $("scan-results").innerHTML = ""; $("scan-summary").classList.add("hidden"); $("btn-scan-add").classList.add("hidden"); $("btn-scan-rescan").classList.add("hidden");
+  $("scan-progress").classList.add("hidden"); $("scan-results").innerHTML = ""; $("scan-summary").classList.add("hidden"); $("btn-scan-add").classList.add("hidden");
   $("done-text").textContent = `${todo.length} question${todo.length === 1 ? "" : "s"} added` + (skipped ? ` · ${skipped} already saved` : "");
   $("scan-done").classList.remove("hidden"); navigator.vibrate?.([20, 40, 20]);
   setTimeout(() => { closeModal(); navigateToQuestions(); }, 1400);
@@ -542,11 +357,10 @@ function renderCrops() {
 }
 
 $("btn-scan-add").addEventListener("click", () => {
-  const nums = crops.map(c => c.n), miss = [];
+  const nums = crops.map(c => c.n), miss = []; 
   if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) { miss.push(n); break; }
   const p = pages[pages.length - 1]; if (!p) return;
-  const fallbackN = miss[0] || (nums.length ? Math.max(...nums) + 1 : nextQNumber);
-  const c = { n: fallbackN, page: pages.length - 1, x: p.canvas.width * .04, y: p.canvas.height * .2, w: p.canvas.width * .92, h: p.canvas.height * .25 };
+  const c = { n: miss[0] || (nums.length ? Math.max(...nums) + 1 : 1), page: pages.length - 1, x: p.canvas.width * .04, y: p.canvas.height * .3, w: p.canvas.width * .92, h: p.canvas.height * .25 };
   c.url = cropUrl(c); crops.push(c); renderCrops(); openEditor(c);
 });
 
@@ -580,6 +394,7 @@ edBox.querySelectorAll("b").forEach(hd => {
 });
 window.addEventListener("resize", () => { if (edCrop && !$("edit-card").classList.contains("hidden")) place(); });
 $("btn-ed-done").addEventListener("click", () => { edCrop.url = cropUrl(edCrop); openCard($("scan-modal-card")); renderCrops(); });
+// closeModal clears crops; keep scan sheet state when returning from editor (handled above via openCard)
 
 $("btn-scan-save").addEventListener("click", async () => {
   const btn = $("btn-scan-save"); btn.disabled = true;
