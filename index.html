@@ -13,7 +13,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=9">
 <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -69,7 +69,7 @@
     <div class="sheet-grip"></div>
     <h3><span class="material-icons spark">auto_awesome</span> AI question cropper</h3>
     <div id="scan-pick">
-      <p class="hint">Upload a DPP PDF or photos (even sideways photos — AI auto-rotates!), or snap pages with your camera.</p>
+      <p class="hint">Upload a DPP PDF or photos (even sideways or handwritten pages), or snap pages with your camera.</p>
       <div class="pick-row">
         <button type="button" class="pick-btn" id="pick-file"><span class="material-icons">upload_file</span>PDF / Photos</button>
         <button type="button" class="pick-btn" id="pick-cam"><span class="material-icons">photo_camera</span>Camera</button>
@@ -96,6 +96,20 @@
     </div>
   </div>
 
+  <div id="api-key-modal-card" class="modal-card hidden">
+    <h3><span class="material-icons spark">key</span> Gemini API Key</h3>
+    <p class="hint">Paste your free Google AI Studio API key for smarter handwriting &amp; rotation detection, or skip to use offline OCR + manual crop.</p>
+    <div class="input-group">
+      <label for="gemini-key-input">Gemini API Key (saved locally in browser)</label>
+      <input type="password" id="gemini-key-input" placeholder="AIza...">
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="btn-save-gemini-key" class="purple-btn-full">Save &amp; Scan with AI</button>
+      <button type="button" id="btn-skip-gemini-key" class="ghost-btn">Skip (Use Offline OCR)</button>
+      <button type="button" id="btn-cancel-gemini-key" class="flat-btn">Cancel</button>
+    </div>
+  </div>
+
   <div id="edit-card" class="modal-card edit-card hidden">
     <div class="pdf-toolbar"><div id="ed-title">Adjust crop</div><button id="btn-ed-done" class="done-btn">Done</button></div>
     <div class="ed-scroll"><div id="ed-wrap" class="ed-wrap"><img id="ed-img" alt="">
@@ -109,6 +123,6 @@
   </div>
 </div>
 <div id="toast" class="toast"></div>
-<script type="module" src="app.js?v=5"></script>
+<script type="module" src="app.js?v=9"></script>
 </body>
 </html>
