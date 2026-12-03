@@ -18,9 +18,17 @@ try {
 const db = getFirestore(app), provider = new GoogleAuthProvider();
 const $ = id => document.getElementById(id) || document.createElement("div");
 
+const GEMINI_KEY_STORAGE = "dpp_gemini_api_key";
+const getGeminiKey = () => localStorage.getItem(GEMINI_KEY_STORAGE) || "";
+const setGeminiKey = k => {
+  const clean = (k || "").trim();
+  if (clean) localStorage.setItem(GEMINI_KEY_STORAGE, clean);
+  else localStorage.removeItem(GEMINI_KEY_STORAGE);
+};
+
 let currentUser = null, currentView = "subjects";
 let selectedSubject = "", selectedChapterId = "", selectedChapterName = "", selectedDppId = "", selectedDppName = "";
-let existingNums = new Set(), nextQNumber = 1, pendingFile = null, crops = [];
+let existingNums = new Set(), nextQNumber = 1, pendingFile = null, crops = [], pages = [];
 
 const contentArea = $("content-render-area"), currentTitle = $("current-title"), crumbs = $("crumbs");
 const btnBack = $("btn-back"), fabAdd = $("fab-add"), actionBar = $("action-bar");
@@ -36,7 +44,13 @@ const fmt = d => d ? new Date(d + "T00:00").toLocaleDateString(undefined, { day:
 getRedirectResult(auth).catch(() => {});
 $("btn-login").addEventListener("click", async () => {
   try { await signInWithPopup(auth, provider); }
-  catch (e) { if (["auth/popup-blocked", "auth/popup-closed-by-user", "auth/cancelled-popup-request", "auth/operation-not-supported-in-this-environment"].includes(e.code) || /mobile|android|iphone/i.test(navigator.userAgent)) signInWithRedirect(auth, provider); else toast("Sign-in failed: " + e.message); }
+  catch (e) {
+    if (["auth/popup-blocked", "auth/popup-closed-by-user", "auth/cancelled-popup-request", "auth/operation-not-supported-in-this-environment"].includes(e.code) || /mobile|android|iphone/i.test(navigator.userAgent)) {
+      signInWithRedirect(auth, provider);
+    } else {
+      toast("Sign-in failed: " + e.message);
+    }
+  }
 });
 $("btn-logout").addEventListener("click", () => signOut(auth));
 onAuthStateChanged(auth, user => {
@@ -48,7 +62,8 @@ onAuthStateChanged(auth, user => {
 
 // ---------- Rendering ----------
 function setHeader(title, trail, canBack, canAdd, canScan) {
-  currentTitle.textContent = title; crumbs.textContent = trail;
+  currentTitle.textContent = title;
+  crumbs.textContent = trail;
   btnBack.classList.toggle("hidden", !canBack);
   fabAdd.classList.toggle("hidden", !canAdd);
   actionBar.classList.toggle("hidden", !canScan);
@@ -56,7 +71,8 @@ function setHeader(title, trail, canBack, canAdd, canScan) {
 const skeleton = () => contentArea.innerHTML = '<div class="skeleton"></div>'.repeat(3);
 function card({ icon, title, sub, badge, onOpen, onDelete }, i = 0) {
   const d = document.createElement("div");
-  d.className = "tracker-card"; d.style.animationDelay = i * 30 + "ms";
+  d.className = "tracker-card";
+  d.style.animationDelay = i * 30 + "ms";
   d.innerHTML = `<span class="card-icon material-icons">${icon}</span><div class="card-body"><div class="card-title">${esc(title)}</div>${sub ? `<div class="card-sub">${esc(sub)}</div>` : ""}</div>${badge ? `<span class="badge">${badge}</span>` : ""}${onDelete ? '<span class="material-icons delete-btn">delete</span>' : ""}`;
   d.addEventListener("click", onOpen);
   if (onDelete) d.querySelector(".delete-btn").addEventListener("click", e => { e.stopPropagation(); onDelete(); });
@@ -70,50 +86,73 @@ async function fetchList(col, ...cons) {
 
 // ---------- Navigation ----------
 function navigateToSubjects() {
-  currentView = "subjects"; setHeader("Subjects", "DPP Tracker", false, false, false);
+  currentView = "subjects";
+  setHeader("Subjects", "DPP Tracker", false, false, false);
   contentArea.innerHTML = "";
   [["Physics", "bolt"], ["Chemistry", "science"], ["Math", "calculate"]].forEach(([s, icon], i) =>
     card({ icon, title: s, sub: "Open chapters", onOpen: () => { selectedSubject = s; navigateToChapters(); } }, i));
 }
 
 async function navigateToChapters() {
-  currentView = "chapters"; setHeader(`${selectedSubject}`, "Chapters", true, true, false); skeleton();
+  currentView = "chapters";
+  setHeader(`${selectedSubject}`, "Chapters", true, true, false);
+  skeleton();
   try {
     const items = await fetchList("chapters", where("userId", "==", currentUser.uid), where("subject", "==", selectedSubject));
     if (!items.length) return empty("menu_book", "No chapters yet. Tap + to add one.");
     contentArea.innerHTML = "";
     items.forEach((it, i) => card({ icon: "menu_book", title: it.name, sub: fmt(it.date), onOpen: () => { selectedChapterId = it.id; selectedChapterName = it.name; navigateToDpps(); }, onDelete: () => deleteRecord("chapters", it.id) }, i));
-  } catch (err) { empty("error_outline", "Error: " + esc(err.message)); }
+  } catch (err) {
+    empty("error_outline", "Error: " + esc(err.message));
+  }
 }
 
 async function navigateToDpps() {
-  currentView = "dpps"; setHeader(selectedChapterName, `${selectedSubject} › DPPs`, true, true, false); skeleton();
+  currentView = "dpps";
+  setHeader(selectedChapterName, `${selectedSubject} › DPPs`, true, true, false);
+  skeleton();
   try {
     const items = await fetchList("dpps", where("chapterId", "==", selectedChapterId));
     if (!items.length) return empty("assignment", "No DPPs yet. Tap + to add one.");
     contentArea.innerHTML = "";
     items.forEach((it, i) => card({ icon: "assignment", title: it.name, sub: fmt(it.date), onOpen: () => { selectedDppId = it.id; selectedDppName = it.name; navigateToQuestions(); }, onDelete: () => deleteRecord("dpps", it.id) }, i));
-  } catch (err) { empty("error_outline", "Error: " + esc(err.message)); }
+  } catch (err) {
+    empty("error_outline", "Error: " + esc(err.message));
+  }
 }
 
 async function navigateToQuestions() {
-  currentView = "questions"; setHeader(selectedDppName, `${selectedChapterName} › Solutions`, true, true, true); skeleton();
+  currentView = "questions";
+  setHeader(selectedDppName, `${selectedChapterName} › Solutions`, true, true, true);
+  skeleton();
   try {
     const items = (await fetchList("questions", where("dppId", "==", selectedDppId))).sort((a, b) => (a.number || 0) - (b.number || 0));
-    existingNums = new Set(items.map(q => +q.number)); nextQNumber = items.length ? Math.max(...items.map(q => +q.number || 0)) + 1 : 1;
+    existingNums = new Set(items.map(q => +q.number));
+    nextQNumber = items.length ? Math.max(...items.map(q => +q.number || 0)) + 1 : 1;
     if (!items.length) return empty("quiz", "No questions yet. Use the AI cropper or tap +.");
     contentArea.innerHTML = "";
     items.forEach((it, i) => {
       const has = !!it.fileDataStream;
-      card({ icon: has ? "image" : "notes", title: `Question ${it.number}`, sub: it.notes ? it.notes.slice(0, 60) : fmt(it.date), badge: has ? "View" : "", onOpen: () => has ? openInlineFile(it.id, `Question ${it.number}`) : toast(it.notes || "No file attached"), onDelete: () => deleteRecord("questions", it.id) }, i);
+      card({
+        icon: has ? "image" : "notes",
+        title: `Question ${it.number}`,
+        sub: it.notes ? it.notes.slice(0, 60) : fmt(it.date),
+        badge: has ? "View" : "",
+        onOpen: () => has ? openInlineFile(it.id, `Question ${it.number}`) : toast(it.notes || "No file attached"),
+        onDelete: () => deleteRecord("questions", it.id)
+      }, i);
     });
-  } catch (err) { empty("error_outline", "Error: " + esc(err.message)); }
+  } catch (err) {
+    empty("error_outline", "Error: " + esc(err.message));
+  }
 }
 
 const reload = () => ({ chapters: navigateToChapters, dpps: navigateToDpps, questions: navigateToQuestions }[currentView])();
 async function deleteRecord(col, id) {
   if (!confirm("Delete this?")) return;
-  await deleteDoc(doc(db, col, id)); toast("Deleted"); reload();
+  await deleteDoc(doc(db, col, id));
+  toast("Deleted");
+  reload();
 }
 btnBack.addEventListener("click", () => {
   if (currentView === "chapters") navigateToSubjects();
@@ -122,8 +161,16 @@ btnBack.addEventListener("click", () => {
 });
 
 // ---------- Modals ----------
-function openCard(c) { modalContainer.classList.remove("hidden"); cards.forEach(x => x.classList.toggle("hidden", x !== c)); }
-function closeModal() { modalContainer.classList.add("hidden"); cards.forEach(x => x.classList.add("hidden")); crops = []; pages = []; }
+function openCard(c) {
+  modalContainer.classList.remove("hidden");
+  cards.forEach(x => x.classList.toggle("hidden", x !== c));
+}
+function closeModal() {
+  modalContainer.classList.add("hidden");
+  cards.forEach(x => x.classList.add("hidden"));
+  crops = [];
+  pages = [];
+}
 $("btn-modal-cancel").addEventListener("click", closeModal);
 $("btn-scan-cancel").addEventListener("click", closeModal);
 $("btn-close-viewer").addEventListener("click", closeModal);
@@ -135,23 +182,34 @@ fabAdd.addEventListener("click", () => {
   $("input-label-text").textContent = isQ ? "Question Number" : "Name";
   $("primary-input").type = isQ ? "number" : "text";
   $("primary-input").value = isQ ? nextQNumber : "";
-  $("record-date").value = today(); $("question-notes").value = "";
-  $("solution-file-picker").value = ""; pendingFile = null;
+  $("record-date").value = today();
+  $("question-notes").value = "";
+  $("solution-file-picker").value = "";
+  pendingFile = null;
   $("selected-file-indicator").textContent = "No file selected (Max 15MB)";
   $("question-file-fields").classList.toggle("hidden", !isQ);
-  modalError.textContent = ""; openCard($("form-modal-card"));
+  modalError.textContent = "";
+  openCard($("form-modal-card"));
 });
 $("solution-file-picker").addEventListener("change", e => {
-  const f = e.target.files[0]; pendingFile = f || null;
+  const f = e.target.files[0];
+  pendingFile = f || null;
   $("selected-file-indicator").textContent = f ? f.name : "No file selected (Max 15MB)";
 });
 
-const toDataURL = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+const toDataURL = f => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(r.result);
+  r.onerror = rej;
+  r.readAsDataURL(f);
+});
 
 $("btn-modal-submit").addEventListener("click", async () => {
   const val = $("primary-input").value.trim(), date = $("record-date").value || today();
   if (!val) { modalError.textContent = "Please fill in the field."; return; }
-  const btn = $("btn-modal-submit"); btn.disabled = true; modalError.textContent = "";
+  const btn = $("btn-modal-submit");
+  btn.disabled = true;
+  modalError.textContent = "";
   try {
     const base = { userId: currentUser.uid, date };
     if (currentView === "chapters") await addDoc(collection(db, "chapters"), { ...base, subject: selectedSubject, name: val });
@@ -162,18 +220,25 @@ $("btn-modal-submit").addEventListener("click", async () => {
         if (pendingFile.size > 15 * 1024 * 1024) throw new Error("File is larger than 15MB.");
         const url = pendingFile.type.startsWith("image/") ? await shrink(await loadImg(URL.createObjectURL(pendingFile))) : await toDataURL(pendingFile);
         if (url.length > 1_400_000) throw new Error("Too big to store (Firestore limit ~1MB). Use a smaller file.");
-        data.fileDataStream = url; data.mimeType = pendingFile.type.startsWith("image/") ? "image/jpeg" : pendingFile.type;
+        data.fileDataStream = url;
+        data.mimeType = pendingFile.type.startsWith("image/") ? "image/jpeg" : pendingFile.type;
       }
       await addDoc(collection(db, "questions"), data);
     }
-    closeModal(); toast("Saved"); reload();
-  } catch (e) { modalError.textContent = e.message; }
+    closeModal();
+    toast("Saved");
+    reload();
+  } catch (e) {
+    modalError.textContent = e.message;
+  }
   btn.disabled = false;
 });
 
 async function openInlineFile(docId, title) {
-  openCard($("viewer-modal-card")); $("pdf-file-name").textContent = title;
-  const vp = document.querySelector(".pdf-render-viewport"); vp.textContent = "Loading...";
+  openCard($("viewer-modal-card"));
+  $("pdf-file-name").textContent = title;
+  const vp = document.querySelector(".pdf-render-viewport");
+  vp.textContent = "Loading...";
   const snap = await getDoc(doc(db, "questions", docId));
   if (!snap.exists()) { vp.textContent = "Not found"; return; }
   const d = snap.data();
@@ -181,15 +246,24 @@ async function openInlineFile(docId, title) {
 }
 
 // ---------- Image helpers ----------
-const loadImg = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+const loadImg = src => new Promise((res, rej) => {
+  const i = new Image();
+  i.onload = () => res(i);
+  i.onerror = rej;
+  i.src = src;
+});
 function shrink(src, maxW = 1400) {
   const w0 = src.naturalWidth || src.width, h0 = src.naturalHeight || src.height;
   let scale = Math.min(1, maxW / w0), q = 0.85, url;
   for (let i = 0; i < 6; i++) {
-    const c = document.createElement("canvas"); c.width = Math.round(w0 * scale); c.height = Math.round(h0 * scale);
+    const c = document.createElement("canvas");
+    c.width = Math.round(w0 * scale);
+    c.height = Math.round(h0 * scale);
     c.getContext("2d").drawImage(src, 0, 0, c.width, c.height);
     url = c.toDataURL("image/jpeg", q);
-    if (url.length < 900_000) break; scale *= .8; q -= .05;
+    if (url.length < 900_000) break;
+    scale *= 0.8;
+    q -= 0.05;
   }
   return url;
 }
@@ -207,15 +281,23 @@ function rotateCanvas(src, deg) {
   return c;
 }
 
-// ---------- AI question detection + Band-Splitter Fallback ----------
-let pages = [];   // {canvas, view}
+// ---------- Gemini Vision + OCR + Band-Splitter Fallback ----------
 const scanBar = $("scan-bar"), scanStatus = $("scan-status");
-const progress = (p, msg) => { $("scan-progress").classList.remove("hidden"); scanBar.style.width = Math.round(p * 100) + "%"; scanStatus.textContent = msg; };
+const progress = (p, msg) => {
+  $("scan-progress").classList.remove("hidden");
+  scanBar.style.width = Math.round(p * 100) + "%";
+  scanStatus.textContent = msg;
+};
 
 $("btn-scan").addEventListener("click", () => {
-  crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
+  crops = [];
+  pages = [];
+  $("scan-results").innerHTML = "";
+  $("scan-error").textContent = "";
   ["scan-progress", "scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
-  $("scan-pick").classList.remove("hidden"); $("scan-file").value = ""; $("scan-cam").value = "";
+  $("scan-pick").classList.remove("hidden");
+  $("scan-file").value = "";
+  $("scan-cam").value = "";
   openCard($("scan-modal-card"));
 });
 
@@ -226,31 +308,100 @@ async function pagesFromFile(file, onPage) {
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
     for (let p = 1; p <= pdf.numPages; p++) {
       const page = await pdf.getPage(p), base = page.getViewport({ scale: 1 }), vp = page.getViewport({ scale: Math.min(3, 2000 / base.width) });
-      const c = document.createElement("canvas"); c.width = vp.width; c.height = vp.height;
+      const c = document.createElement("canvas");
+      c.width = vp.width;
+      c.height = vp.height;
       await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
       await onPage(c, `${file.name} · page ${p}/${pdf.numPages}`, true);
     }
   } else {
-    const img = await loadImg(URL.createObjectURL(file)), k = Math.min(1, 2400 / Math.max(img.naturalWidth, img.naturalHeight)), c = document.createElement("canvas");
-    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k); c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    const img = await loadImg(URL.createObjectURL(file));
+    const k = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * k);
+    c.height = Math.round(img.naturalHeight * k);
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
     await onPage(c, file.name, false);
   }
+}
+
+async function detectWithGemini(canvas, apiKey) {
+  const base64Data = canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+  const prompt =
+    "Examine this study/DPP/notebook page (it may be rotated or handwritten). " +
+    "Detect every numbered question or solution block (for example 8, 9, 10 or Q1, Q2). " +
+    "Return a JSON array of objects with 'number' (integer) and 'box_2d' ([ymin, xmin, ymax, xmax] normalized 0-1000) covering each question's full content.";
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: prompt },
+            { inline_data: { mime_type: "image/jpeg", data: base64Data } }
+          ]
+        }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                number: { type: "INTEGER" },
+                box_2d: { type: "ARRAY", items: { type: "INTEGER" } }
+              },
+              required: ["number", "box_2d"]
+            }
+          }
+        }
+      })
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Gemini API ${res.status}${errText ? ": " + errText.slice(0, 120) : ""}`);
+  }
+  const data = await res.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "[]";
+  const parsed = JSON.parse(rawText);
+  if (!Array.isArray(parsed)) return [];
+
+  return parsed
+    .filter(item => Array.isArray(item.box_2d) && item.box_2d.length === 4)
+    .map(item => {
+      const [ymin, xmin, ymax, xmax] = item.box_2d;
+      const x = Math.max(0, (xmin / 1000) * canvas.width);
+      const y = Math.max(0, (ymin / 1000) * canvas.height);
+      const w = Math.max(20, ((xmax - xmin) / 1000) * canvas.width);
+      const h = Math.max(20, ((ymax - ymin) / 1000) * canvas.height);
+      return { n: Number(item.number), x, y, w, h };
+    });
 }
 
 function prep(src, binarize = true) {
   const maxDim = Math.max(src.width, src.height);
   const s = maxDim < 2000 ? 2000 / maxDim : 1;
   const c = document.createElement("canvas");
-  c.width = Math.round(src.width * s); c.height = Math.round(src.height * s);
-  const x = c.getContext("2d"); x.drawImage(src, 0, 0, c.width, c.height);
+  c.width = Math.round(src.width * s);
+  c.height = Math.round(src.height * s);
+  const x = c.getContext("2d");
+  x.drawImage(src, 0, 0, c.width, c.height);
   const im = x.getImageData(0, 0, c.width, c.height), d = im.data, hist = new Uint32Array(256);
 
   for (let i = 0; i < d.length; i += 4) {
     const g = Math.max(0, Math.min(255, (d[i] * 0.55 + d[i + 1] * 0.35 + d[i + 2] * 0.10) | 0));
-    d[i] = g; hist[g]++;
+    d[i] = g;
+    hist[g]++;
   }
-  const n = d.length / 4; let lo = 0, hi = 255, a = 0;
-  while (lo < 254 && (a += hist[lo]) < n * 0.01) lo++; a = 0;
+  const n = d.length / 4;
+  let lo = 0, hi = 255, a = 0;
+  while (lo < 254 && (a += hist[lo]) < n * 0.01) lo++;
+  a = 0;
   while (hi > lo + 1 && (a += hist[hi]) < n * 0.12) hi--;
   const k = 255 / Math.max(1, hi - lo);
 
@@ -260,7 +411,8 @@ function prep(src, binarize = true) {
     v = Math.max(0, Math.min(255, v));
     d[i] = d[i + 1] = d[i + 2] = v;
   }
-  x.putImageData(im, 0, 0); return { c, s };
+  x.putImageData(im, 0, 0);
+  return { c, s };
 }
 
 function cropMarginStrip(preppedCanvas, stripRatio = 0.24) {
@@ -323,7 +475,8 @@ function detectQuestions(words, W, H, marginWords = []) {
       }
     });
     let k = best.indexOf(Math.max(...best));
-    g.keep = []; g.score = best[k];
+    g.keep = [];
+    g.score = best[k];
     for (; k >= 0; k = prev[k]) g.keep.unshift(g.items[k]);
   });
 
@@ -349,7 +502,6 @@ function detectQuestions(words, W, H, marginWords = []) {
   return out;
 }
 
-// Fallback when OCR cannot read handwritten question numbers: splits page into 3 editable bands
 function buildFallbackBands(pageIdx = 0, bands = 3) {
   const p = pages[pageIdx];
   if (!p) return [];
@@ -366,79 +518,117 @@ function buildFallbackBands(pageIdx = 0, bands = 3) {
   }));
 }
 
-const thumb = (c, w = 700) => { const t = document.createElement("canvas"), k = Math.min(1, w / c.width); t.width = c.width * k; t.height = c.height * k; t.getContext("2d").drawImage(c, 0, 0, t.width, t.height); return t.toDataURL("image/jpeg", .75); };
+const thumb = (c, w = 700) => {
+  const t = document.createElement("canvas"), k = Math.min(1, w / c.width);
+  t.width = c.width * k;
+  t.height = c.height * k;
+  t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
+  return t.toDataURL("image/jpeg", 0.75);
+};
 function cropCanvas(c) {
-  const p = pages[c.page].canvas, o = document.createElement("canvas"); o.width = Math.round(c.w); o.height = Math.round(c.h);
-  o.getContext("2d").drawImage(p, c.x, c.y, c.w, c.h, 0, 0, o.width, o.height); return o;
+  const p = pages[c.page].canvas, o = document.createElement("canvas");
+  o.width = Math.round(c.w);
+  o.height = Math.round(c.h);
+  o.getContext("2d").drawImage(p, c.x, c.y, c.w, c.h, 0, 0, o.width, o.height);
+  return o;
 }
 const cropUrl = c => shrink(cropCanvas(c));
 
-const picks = () => { $("pick-file").onclick = () => $("scan-file").click(); $("pick-cam").onclick = () => $("scan-cam").click(); };
+const picks = () => {
+  $("pick-file").onclick = () => $("scan-file").click();
+  $("pick-cam").onclick = () => $("scan-cam").click();
+};
 picks();
 const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
 
-async function recognizePageSmart(fullWorker, marginWorker, baseCanvas, isPdf, pageIdx, label) {
-  const angles = isPdf ? [0] : (baseCanvas.width > baseCanvas.height ? [270, 90, 0, 180] : [0, 270, 90, 180]);
-  let bestResult = { angle: 0, canvas: baseCanvas, rects: [], score: -1 };
-
-  for (let ai = 0; ai < angles.length; ai++) {
-    const deg = angles[ai];
-    const candCanvas = deg === 0 ? baseCanvas : rotateCanvas(baseCanvas, deg);
-    $("scan-live-img").src = thumb(candCanvas, 900);
-    progress(0.15 + 0.65 * (ai / angles.length), `Scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
-
-    const { c, s } = prep(candCanvas, true);
-    const strip = cropMarginStrip(c, 0.24);
-    const [fullRes, marginRes] = await Promise.all([fullWorker.recognize(c), marginWorker.recognize(strip)]);
-
-    const rects = detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).map(r => ({
-      n: r.n, page: pageIdx, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
-    }));
-
-    const seqBonus = rects.length >= 2 ? 15 : 0;
-    const score = rects.length * 6 + seqBonus + (fullRes.data.confidence || 0) * 0.05;
-    if (score > bestResult.score) bestResult = { angle: deg, canvas: candCanvas, rects, score };
-    if (rects.length >= 2) break;
-  }
-
-  pages[pageIdx] = { canvas: bestResult.canvas, view: thumb(bestResult.canvas, 900) };
-  $("scan-live-img").src = pages[pageIdx].view;
-  return bestResult.rects;
-}
-
-async function runScan(files) {
-  if (!files.length) return;
-  crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
-  ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
-  $("scan-pick").classList.add("hidden"); $("scan-live").classList.remove("hidden");
+async function recognizeWithOcrFallback(baseCanvas, isPdf, pageIdx, label) {
   let fullWorker, marginWorker;
   try {
-    progress(0.05, "Starting AI engine…");
     [fullWorker, marginWorker] = await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")]);
     await fullWorker.setParameters({ tessedit_pageseg_mode: "3" });
     await marginWorker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "0123456789Qq.():-oOlI" });
 
+    const angles = isPdf ? [0] : (baseCanvas.width > baseCanvas.height ? [270, 90, 0, 180] : [0, 270, 90, 180]);
+    let bestResult = { canvas: baseCanvas, rects: [], score: -1 };
+
+    for (let ai = 0; ai < angles.length; ai++) {
+      const deg = angles[ai];
+      const candCanvas = deg === 0 ? baseCanvas : rotateCanvas(baseCanvas, deg);
+      $("scan-live-img").src = thumb(candCanvas, 900);
+      progress(0.2 + 0.6 * (ai / angles.length), `OCR scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
+
+      const { c, s } = prep(candCanvas, true);
+      const strip = cropMarginStrip(c, 0.24);
+      const [fullRes, marginRes] = await Promise.all([fullWorker.recognize(c), marginWorker.recognize(strip)]);
+
+      const rects = detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).map(r => ({
+        n: r.n, page: pageIdx, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
+      }));
+      const score = rects.length * 6 + (rects.length >= 2 ? 15 : 0) + (fullRes.data.confidence || 0) * 0.05;
+      if (score > bestResult.score) bestResult = { canvas: candCanvas, rects, score };
+      if (rects.length >= 2) break;
+    }
+
+    pages[pageIdx] = { canvas: bestResult.canvas, view: thumb(bestResult.canvas, 900) };
+    $("scan-live-img").src = pages[pageIdx].view;
+    return bestResult.rects;
+  } finally {
+    try { fullWorker && await fullWorker.terminate(); marginWorker && await marginWorker.terminate(); } catch (e) {}
+  }
+}
+
+async function runScan(files) {
+  if (!files.length) return;
+  crops = [];
+  pages = [];
+  $("scan-results").innerHTML = "";
+  $("scan-error").textContent = "";
+  ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
+  $("scan-pick").classList.add("hidden");
+  $("scan-live").classList.remove("hidden");
+
+  let apiKey = getGeminiKey();
+  if (!apiKey) {
+    const entered = window.prompt("Optional: Enter a Gemini API key for smarter handwriting & rotation detection (or leave blank to use offline OCR + manual crop):");
+    if (entered && entered.trim()) {
+      setGeminiKey(entered);
+      apiKey = entered.trim();
+    }
+  }
+
+  try {
+    progress(0.05, "Loading pages…");
     const rawPages = [];
     for (const f of files) {
       await pagesFromFile(f, async (canvas, label, isPdf) => {
         const pi = pages.push({ canvas, view: thumb(canvas, 900) }) - 1;
         rawPages.push({ canvas, label, isPdf, pi });
         if (pi === 0) $("scan-live-img").src = pages[0].view;
-        progress(0.12, `Loaded ${label}…`);
       });
     }
 
+    let usedFallback = false;
     for (let i = 0; i < rawPages.length; i++) {
       const rp = rawPages[i];
-      const found = await recognizePageSmart(fullWorker, marginWorker, rp.canvas, rp.isPdf, rp.pi, rp.label);
+      progress(0.15 + 0.7 * (i / rawPages.length), `Analyzing ${rp.label}…`);
+      let found = [];
+
+      if (apiKey) {
+        try {
+          found = (await detectWithGemini(rp.canvas, apiKey)).map(r => ({ ...r, page: rp.pi }));
+        } catch (gemErr) {
+          console.warn("Gemini vision fallback to OCR:", gemErr);
+          found = await recognizeWithOcrFallback(rp.canvas, rp.isPdf, rp.pi, rp.label);
+        }
+      } else {
+        found = await recognizeWithOcrFallback(rp.canvas, rp.isPdf, rp.pi, rp.label);
+      }
+
       crops.push(...found);
     }
 
-    await Promise.all([fullWorker.terminate(), marginWorker.terminate()]);
     const seen = new Set();
     crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
-
-    let usedFallback = false;
     if (!crops.length && pages.length) {
       crops = buildFallbackBands(0, 3);
       usedFallback = true;
@@ -446,17 +636,17 @@ async function runScan(files) {
 
     crops.sort((a, b) => a.n - b.n);
     crops.forEach(c => c.url = cropUrl(c));
-    progress(1, "Done"); navigator.vibrate?.(30);
+    progress(1, "Done");
+    navigator.vibrate?.(30);
 
     $("scan-progress").classList.add("hidden");
     if (usedFallback) {
-      $("scan-error").textContent = "Handwriting wasn't clear enough for auto-numbering — created 3 starter boxes so you can adjust & number them easily.";
+      $("scan-error").textContent = "Created 3 starter crop boxes — tap Adjust to fit each question or update the Q numbers.";
     }
     renderCrops();
     $("btn-scan-add").classList.remove("hidden");
     $("btn-scan-rescan").classList.remove("hidden");
   } catch (err) {
-    try { fullWorker && fullWorker.terminate(); marginWorker && marginWorker.terminate(); } catch (e) {}
     $("scan-error").textContent = "Scan failed: " + err.message;
     $("scan-pick").classList.remove("hidden");
     $("scan-progress").classList.add("hidden");
@@ -471,30 +661,31 @@ $("btn-scan-rescan").addEventListener("click", async () => {
   ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan"].forEach(i => $(i).classList.add("hidden"));
   $("scan-results").innerHTML = "";
   progress(0.1, "Rotating 90° & re-scanning…");
-  let fullWorker, marginWorker;
   try {
-    [fullWorker, marginWorker] = await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")]);
-    await fullWorker.setParameters({ tessedit_pageseg_mode: "3" });
-    await marginWorker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "0123456789Qq.():-oOlI" });
     crops = [];
+    const apiKey = getGeminiKey();
     for (let i = 0; i < pages.length; i++) {
       const rot = rotateCanvas(pages[i].canvas, 90);
       pages[i] = { canvas: rot, view: thumb(rot, 900) };
       $("scan-live-img").src = pages[i].view;
-      const { c, s } = prep(rot, true);
-      const strip = cropMarginStrip(c, 0.24);
-      const [fullRes, marginRes] = await Promise.all([fullWorker.recognize(c), marginWorker.recognize(strip)]);
-      detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).forEach(r => crops.push({
-        n: r.n, page: i, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
-      }));
+      let found = [];
+      if (apiKey) {
+        try {
+          found = (await detectWithGemini(rot, apiKey)).map(r => ({ ...r, page: i }));
+        } catch (e) {
+          found = await recognizeWithOcrFallback(rot, false, i, `Page ${i + 1}`);
+        }
+      } else {
+        found = await recognizeWithOcrFallback(rot, false, i, `Page ${i + 1}`);
+      }
+      crops.push(...found);
       progress(0.2 + 0.7 * ((i + 1) / pages.length), `Scanned rotated page ${i + 1}/${pages.length}…`);
     }
-    await Promise.all([fullWorker.terminate(), marginWorker.terminate()]);
     const seen = new Set();
     crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
     if (!crops.length && pages.length) {
       crops = buildFallbackBands(0, 3);
-      $("scan-error").textContent = "Still no numbers read — created 3 starter boxes. Tap Adjust on any box to fit your question.";
+      $("scan-error").textContent = "Created 3 starter crop boxes — tap Adjust to fit each question.";
     }
     crops.sort((a, b) => a.n - b.n);
     crops.forEach(c => c.url = cropUrl(c));
@@ -503,7 +694,6 @@ $("btn-scan-rescan").addEventListener("click", async () => {
     $("btn-scan-rescan").classList.remove("hidden");
     renderCrops();
   } catch (err) {
-    try { fullWorker && fullWorker.terminate(); marginWorker && marginWorker.terminate(); } catch (e) {}
     $("scan-progress").classList.add("hidden");
     $("scan-error").textContent = "Rotate failed: " + err.message;
   }
@@ -511,22 +701,39 @@ $("btn-scan-rescan").addEventListener("click", async () => {
 
 async function saveCrops() {
   const todo = crops.filter(c => !existingNums.has(c.n)), skipped = crops.length - todo.length;
-  $("scan-progress").classList.remove("hidden"); $("btn-scan-save").classList.add("hidden");
+  $("scan-progress").classList.remove("hidden");
+  $("btn-scan-save").classList.add("hidden");
   for (let i = 0; i < todo.length; i += 6) {
-    progress(.5 + .5 * i / todo.length, `Saving questions ${i + 1}–${Math.min(todo.length, i + 6)} of ${todo.length}…`);
-    await Promise.all(todo.slice(i, i + 6).map(c => addDoc(collection(db, "questions"), { userId: currentUser.uid, date: today(), dppId: selectedDppId, number: c.n, notes: "", fileDataStream: c.url || cropUrl(c), mimeType: "image/jpeg" })));
+    progress(0.5 + 0.5 * i / todo.length, `Saving questions ${i + 1}–${Math.min(todo.length, i + 6)} of ${todo.length}…`);
+    await Promise.all(todo.slice(i, i + 6).map(c => addDoc(collection(db, "questions"), {
+      userId: currentUser.uid,
+      date: today(),
+      dppId: selectedDppId,
+      number: c.n,
+      notes: "",
+      fileDataStream: c.url || cropUrl(c),
+      mimeType: "image/jpeg"
+    })));
   }
-  $("scan-progress").classList.add("hidden"); $("scan-results").innerHTML = ""; $("scan-summary").classList.add("hidden"); $("btn-scan-add").classList.add("hidden"); $("btn-scan-rescan").classList.add("hidden");
+  $("scan-progress").classList.add("hidden");
+  $("scan-results").innerHTML = "";
+  $("scan-summary").classList.add("hidden");
+  $("btn-scan-add").classList.add("hidden");
+  $("btn-scan-rescan").classList.add("hidden");
   $("done-text").textContent = `${todo.length} question${todo.length === 1 ? "" : "s"} added` + (skipped ? ` · ${skipped} already saved` : "");
-  $("scan-done").classList.remove("hidden"); navigator.vibrate?.([20, 40, 20]);
+  $("scan-done").classList.remove("hidden");
+  navigator.vibrate?.([20, 40, 20]);
   setTimeout(() => { closeModal(); navigateToQuestions(); }, 1400);
 }
 
 function renderCrops() {
   crops.sort((a, b) => a.n - b.n);
-  const g = $("scan-results"); g.innerHTML = "";
+  const g = $("scan-results");
+  g.innerHTML = "";
   crops.forEach((c, i) => {
-    const d = document.createElement("div"); d.className = "scan-item"; d.style.animationDelay = i * 40 + "ms";
+    const d = document.createElement("div");
+    d.className = "scan-item";
+    d.style.animationDelay = i * 40 + "ms";
     d.innerHTML = `<img src="${c.url}"><span class="edit-tag"><span class="material-icons">crop</span>Adjust</span><div>Q<input type="number" inputmode="numeric" value="${c.n}"><button title="Remove"><span class="material-icons">delete</span></button></div>`;
     d.querySelector("img").addEventListener("click", () => openEditor(c));
     d.querySelector(".edit-tag").addEventListener("click", () => openEditor(c));
@@ -536,7 +743,8 @@ function renderCrops() {
   });
   const nums = crops.map(c => c.n), missing = [];
   if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) missing.push(n);
-  const sm = $("scan-summary"); sm.classList.toggle("hidden", !crops.length);
+  const sm = $("scan-summary");
+  sm.classList.toggle("hidden", !crops.length);
   sm.innerHTML = `<span class="material-icons">${missing.length ? "info" : "check_circle"}</span><div><b>${crops.length} question${crops.length === 1 ? "" : "s"} ready</b>${missing.length ? `<br>Gap at Q${missing.join(", Q")} — edit Q numbers or tap <b>Add missing</b>` : "<br>Numbers run in sequence — tap <b>Adjust</b> on any box if needed"}</div>`;
   sm.classList.toggle("warn", missing.length > 0);
   $("btn-scan-save").classList.toggle("hidden", !crops.length);
@@ -546,27 +754,41 @@ function renderCrops() {
 $("btn-scan-add").addEventListener("click", () => {
   const nums = crops.map(c => c.n), miss = [];
   if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) { miss.push(n); break; }
-  const p = pages[pages.length - 1]; if (!p) return;
+  const p = pages[pages.length - 1];
+  if (!p) return;
   const fallbackN = miss[0] || (nums.length ? Math.max(...nums) + 1 : nextQNumber);
-  const c = { n: fallbackN, page: pages.length - 1, x: p.canvas.width * .04, y: p.canvas.height * .2, w: p.canvas.width * .92, h: p.canvas.height * .25 };
-  c.url = cropUrl(c); crops.push(c); renderCrops(); openEditor(c);
+  const c = { n: fallbackN, page: pages.length - 1, x: p.canvas.width * 0.04, y: p.canvas.height * 0.2, w: p.canvas.width * 0.92, h: p.canvas.height * 0.25 };
+  c.url = cropUrl(c);
+  crops.push(c);
+  renderCrops();
+  openEditor(c);
 });
 
 // ---------- Crop editor ----------
 let edCrop = null;
 const edImg = $("ed-img"), edBox = $("ed-box");
 function openEditor(c) {
-  edCrop = c; $("ed-title").textContent = `Adjust Q${c.n}`;
-  openCard($("edit-card")); edImg.onload = place; edImg.src = pages[c.page].view; if (edImg.complete) place();
+  edCrop = c;
+  $("ed-title").textContent = `Adjust Q${c.n}`;
+  openCard($("edit-card"));
+  edImg.onload = place;
+  edImg.src = pages[c.page].view;
+  if (edImg.complete) place();
   setTimeout(() => edBox.scrollIntoView({ block: "center" }), 80);
 }
 function place() {
   const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width;
-  Object.assign(edBox.style, { left: edCrop.x * k + "px", top: edCrop.y * k + "px", width: edCrop.w * k + "px", height: edCrop.h * k + "px" });
+  Object.assign(edBox.style, {
+    left: edCrop.x * k + "px",
+    top: edCrop.y * k + "px",
+    width: edCrop.w * k + "px",
+    height: edCrop.h * k + "px"
+  });
 }
 edBox.querySelectorAll("b").forEach(hd => {
   hd.addEventListener("pointerdown", e => {
-    e.preventDefault(); hd.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    hd.setPointerCapture(e.pointerId);
     const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width, s = { ...edCrop }, x0 = e.clientX, y0 = e.clientY, side = hd.dataset.h, MIN = 40;
     const mv = ev => {
       const dx = (ev.clientX - x0) / k, dy = (ev.clientY - y0) / k, c = edCrop;
@@ -576,15 +798,26 @@ edBox.querySelectorAll("b").forEach(hd => {
       if (side === "r") c.w = Math.min(p.width - s.x, Math.max(MIN, s.w + dx));
       place();
     };
-    const up = () => { hd.removeEventListener("pointermove", mv); hd.removeEventListener("pointerup", up); hd.removeEventListener("pointercancel", up); };
-    hd.addEventListener("pointermove", mv); hd.addEventListener("pointerup", up); hd.addEventListener("pointercancel", up);
+    const up = () => {
+      hd.removeEventListener("pointermove", mv);
+      hd.removeEventListener("pointerup", up);
+      hd.removeEventListener("pointercancel", up);
+    };
+    hd.addEventListener("pointermove", mv);
+    hd.addEventListener("pointerup", up);
+    hd.addEventListener("pointercancel", up);
   });
 });
 window.addEventListener("resize", () => { if (edCrop && !$("edit-card").classList.contains("hidden")) place(); });
-$("btn-ed-done").addEventListener("click", () => { edCrop.url = cropUrl(edCrop); openCard($("scan-modal-card")); renderCrops(); });
+$("btn-ed-done").addEventListener("click", () => {
+  edCrop.url = cropUrl(edCrop);
+  openCard($("scan-modal-card"));
+  renderCrops();
+});
 
 $("btn-scan-save").addEventListener("click", async () => {
-  const btn = $("btn-scan-save"); btn.disabled = true;
+  const btn = $("btn-scan-save");
+  btn.disabled = true;
   try { await saveCrops(); } catch (err) { $("scan-error").textContent = err.message; renderCrops(); }
   btn.disabled = false;
 });
