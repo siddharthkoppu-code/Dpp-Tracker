@@ -29,16 +29,42 @@ const setGeminiKey = k => {
 let currentUser = null, currentView = "subjects";
 let selectedSubject = "", selectedChapterId = "", selectedChapterName = "", selectedDppId = "", selectedDppName = "";
 let existingNums = new Set(), nextQNumber = 1, pendingFile = null, crops = [], pages = [];
+let pendingScanFiles = null;
 
 const contentArea = $("content-render-area"), currentTitle = $("current-title"), crumbs = $("crumbs");
 const btnBack = $("btn-back"), fabAdd = $("fab-add"), actionBar = $("action-bar");
-const modalContainer = $("modal-container"), cards = ["form-modal-card", "scan-modal-card", "viewer-modal-card", "edit-card"].map($);
+const modalContainer = $("modal-container"), cards = ["form-modal-card", "scan-modal-card", "viewer-modal-card", "edit-card", "api-key-modal-card"].map($);
 const modalError = $("modal-error-message");
 
 const toast = msg => { const t = $("toast"); t.textContent = msg; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 2600); };
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const today = () => new Date().toISOString().slice(0, 10);
 const fmt = d => d ? new Date(d + "T00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
+
+// Ensure a clean popup modal exists even if index.html wasn't edited manually
+function ensureKeyModal() {
+  if (document.getElementById("api-key-modal-card")) return;
+  const wrap = document.createElement("div");
+  wrap.innerHTML = `
+    <div id="api-key-modal-card" class="modal-card hidden">
+      <h3><span class="material-icons spark">key</span> Gemini API Key</h3>
+      <p class="hint">Paste your free Google AI Studio API key for smarter handwriting &amp; rotation detection, or skip to use offline OCR + manual crop.</p>
+      <div class="input-group">
+        <label for="gemini-key-input">Gemini API Key (saved locally in browser)</label>
+        <input type="password" id="gemini-key-input" placeholder="AIza...">
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btn-save-gemini-key" class="purple-btn-full">Save &amp; Scan with AI</button>
+        <button type="button" id="btn-skip-gemini-key" class="ghost-btn">Skip (Use Offline OCR)</button>
+        <button type="button" id="btn-cancel-gemini-key" class="flat-btn">Cancel</button>
+      </div>
+    </div>
+  `;
+  const cardEl = wrap.firstElementChild;
+  modalContainer.appendChild(cardEl);
+  cards.push(cardEl);
+}
+ensureKeyModal();
 
 // ---------- Auth ----------
 getRedirectResult(auth).catch(() => {});
@@ -170,11 +196,48 @@ function closeModal() {
   cards.forEach(x => x.classList.add("hidden"));
   crops = [];
   pages = [];
+  pendingScanFiles = null;
 }
 $("btn-modal-cancel").addEventListener("click", closeModal);
 $("btn-scan-cancel").addEventListener("click", closeModal);
 $("btn-close-viewer").addEventListener("click", closeModal);
 modalContainer.addEventListener("click", e => { if (e.target === modalContainer) closeModal(); });
+
+function openKeyPopup(filesToScan = null) {
+  pendingScanFiles = filesToScan;
+  $("gemini-key-input").value = getGeminiKey();
+  openCard($("api-key-modal-card"));
+  setTimeout(() => $("gemini-key-input").focus(), 60);
+}
+
+$("btn-save-gemini-key").addEventListener("click", () => {
+  setGeminiKey($("gemini-key-input").value);
+  toast(getGeminiKey() ? "Gemini API key saved" : "Gemini API key cleared");
+  const files = pendingScanFiles;
+  pendingScanFiles = null;
+  if (files && files.length) {
+    executeScan(files);
+  } else {
+    openCard($("scan-modal-card"));
+  }
+});
+
+$("btn-skip-gemini-key").addEventListener("click", () => {
+  const files = pendingScanFiles;
+  pendingScanFiles = null;
+  if (files && files.length) {
+    executeScan(files);
+  } else {
+    openCard($("scan-modal-card"));
+  }
+});
+
+$("btn-cancel-gemini-key").addEventListener("click", () => {
+  const hadFiles = !!pendingScanFiles;
+  pendingScanFiles = null;
+  if (hadFiles) openCard($("scan-modal-card"));
+  else closeModal();
+});
 
 fabAdd.addEventListener("click", () => {
   const isQ = currentView === "questions";
@@ -299,6 +362,9 @@ $("btn-scan").addEventListener("click", () => {
   $("scan-file").value = "";
   $("scan-cam").value = "";
   openCard($("scan-modal-card"));
+  if (!getGeminiKey()) {
+    toast("Tip: Tap 'Set Gemini Key' or enter key when scanning");
+  }
 });
 
 async function pagesFromFile(file, onPage) {
@@ -578,7 +644,16 @@ async function recognizeWithOcrFallback(baseCanvas, isPdf, pageIdx, label) {
 }
 
 async function runScan(files) {
-  if (!files.length) return;
+  if (!files || !files.length) return;
+  if (!getGeminiKey()) {
+    openKeyPopup(files);
+    return;
+  }
+  await executeScan(files);
+}
+
+async function executeScan(files) {
+  if (!files || !files.length) return;
   crops = [];
   pages = [];
   $("scan-results").innerHTML = "";
@@ -586,16 +661,9 @@ async function runScan(files) {
   ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
   $("scan-pick").classList.add("hidden");
   $("scan-live").classList.remove("hidden");
+  openCard($("scan-modal-card"));
 
-  let apiKey = getGeminiKey();
-  if (!apiKey) {
-    const entered = window.prompt("Optional: Enter a Gemini API key for smarter handwriting & rotation detection (or leave blank to use offline OCR + manual crop):");
-    if (entered && entered.trim()) {
-      setGeminiKey(entered);
-      apiKey = entered.trim();
-    }
-  }
-
+  const apiKey = getGeminiKey();
   try {
     progress(0.05, "Loading pages…");
     const rawPages = [];
@@ -789,35 +857,4 @@ edBox.querySelectorAll("b").forEach(hd => {
   hd.addEventListener("pointerdown", e => {
     e.preventDefault();
     hd.setPointerCapture(e.pointerId);
-    const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width, s = { ...edCrop }, x0 = e.clientX, y0 = e.clientY, side = hd.dataset.h, MIN = 40;
-    const mv = ev => {
-      const dx = (ev.clientX - x0) / k, dy = (ev.clientY - y0) / k, c = edCrop;
-      if (side === "t") { c.y = Math.min(s.y + s.h - MIN, Math.max(0, s.y + dy)); c.h = s.y + s.h - c.y; }
-      if (side === "b") c.h = Math.min(p.height - s.y, Math.max(MIN, s.h + dy));
-      if (side === "l") { c.x = Math.min(s.x + s.w - MIN, Math.max(0, s.x + dx)); c.w = s.x + s.w - c.x; }
-      if (side === "r") c.w = Math.min(p.width - s.x, Math.max(MIN, s.w + dx));
-      place();
-    };
-    const up = () => {
-      hd.removeEventListener("pointermove", mv);
-      hd.removeEventListener("pointerup", up);
-      hd.removeEventListener("pointercancel", up);
-    };
-    hd.addEventListener("pointermove", mv);
-    hd.addEventListener("pointerup", up);
-    hd.addEventListener("pointercancel", up);
-  });
-});
-window.addEventListener("resize", () => { if (edCrop && !$("edit-card").classList.contains("hidden")) place(); });
-$("btn-ed-done").addEventListener("click", () => {
-  edCrop.url = cropUrl(edCrop);
-  openCard($("scan-modal-card"));
-  renderCrops();
-});
-
-$("btn-scan-save").addEventListener("click", async () => {
-  const btn = $("btn-scan-save");
-  btn.disabled = true;
-  try { await saveCrops(); } catch (err) { $("scan-error").textContent = err.message; renderCrops(); }
-  btn.disabled = false;
-});
+    const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width, s = { ...edCrop }, x0 = e.clientX, y0 = e.clientY, side = hd
