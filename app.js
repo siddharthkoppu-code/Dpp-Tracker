@@ -207,7 +207,7 @@ function rotateCanvas(src, deg) {
   return c;
 }
 
-// ---------- AI question detection (Multi-orientation + Handwritten & Printed OCR) ----------
+// ---------- AI question detection (Multi-orientation + Margin Strip + Handwritten & Printed OCR) ----------
 let pages = [];   // {canvas, view}
 const scanBar = $("scan-bar"), scanStatus = $("scan-status");
 const progress = (p, msg) => { $("scan-progress").classList.remove("hidden"); scanBar.style.width = Math.round(p * 100) + "%"; scanStatus.textContent = msg; };
@@ -237,70 +237,93 @@ async function pagesFromFile(file, onPage) {
   }
 }
 
-// Enhanced preprocessing for both printed DPPs and lined/handwritten notebook photos
-function prep(src) {
+// High-contrast ink isolation: uses Red channel heavily so red notebook margin lines disappear,
+// and adaptive binarization so faint ruled lines turn pure white while pen ink turns crisp black.
+function prep(src, binarize = true) {
   const maxDim = Math.max(src.width, src.height);
-  const s = maxDim < 1800 ? 1800 / maxDim : 1;
+  const s = maxDim < 2000 ? 2000 / maxDim : 1;
   const c = document.createElement("canvas");
   c.width = Math.round(src.width * s); c.height = Math.round(src.height * s);
   const x = c.getContext("2d"); x.drawImage(src, 0, 0, c.width, c.height);
   const im = x.getImageData(0, 0, c.width, c.height), d = im.data, hist = new Uint32Array(256);
+
   for (let i = 0; i < d.length; i += 4) {
-    // Boost blue/dark ink contrast against warm/lined notebook backgrounds
-    const g = Math.max(0, Math.min(255, (d[i] * 0.35 + d[i + 1] * 0.45 + d[i + 2] * 0.20) | 0));
+    // Red-weighted luminance suppresses red margin lines and light blue ruled lines
+    const g = Math.max(0, Math.min(255, (d[i] * 0.55 + d[i + 1] * 0.35 + d[i + 2] * 0.10) | 0));
     d[i] = g; hist[g]++;
   }
   const n = d.length / 4; let lo = 0, hi = 255, a = 0;
-  while (lo < 254 && (a += hist[lo]) < n * 0.015) lo++; a = 0;
-  while (hi > lo + 1 && (a += hist[hi]) < n * 0.05) hi--;
+  while (lo < 254 && (a += hist[lo]) < n * 0.01) lo++; a = 0;
+  while (hi > lo + 1 && (a += hist[hi]) < n * 0.12) hi--;
   const k = 255 / Math.max(1, hi - lo);
+
   for (let i = 0; i < d.length; i += 4) {
     let v = (d[i] - lo) * k;
-    // Soft S-curve contrast boost to make faint handwriting crisp without destroying strokes
-    v = v < 128 ? (v * v) / 128 : 255 - ((255 - v) * (255 - v)) / 128;
+    if (binarize) {
+      // Push paper + faint ruled lines to 255, keep dark pen ink crisp
+      v = v > 165 ? 255 : Math.max(0, v * 0.75);
+    } else {
+      v = v < 128 ? (v * v) / 128 : 255 - ((255 - v) * (255 - v)) / 128;
+    }
     v = Math.max(0, Math.min(255, v));
     d[i] = d[i + 1] = d[i + 2] = v;
   }
   x.putImageData(im, 0, 0); return { c, s };
 }
 
-// Parses question numbers from both printed ("1.", "Q2)", "Q.3") and handwritten margin labels ("8.", "9.", "1o.", "q9")
-function parseQNum(raw) {
+// Extracts just the left margin strip (where handwritten Q numbers like "8.", "9.", "10." sit)
+function cropMarginStrip(preppedCanvas, stripRatio = 0.22) {
+  const sw = Math.round(preppedCanvas.width * stripRatio);
+  const sc = document.createElement("canvas");
+  sc.width = sw;
+  sc.height = preppedCanvas.height;
+  sc.getContext("2d").drawImage(preppedCanvas, 0, 0, sw, preppedCanvas.height, 0, 0, sw, preppedCanvas.height);
+  return sc;
+}
+
+// Parses question numbers from printed ("1.", "Q2)", "Q.3") and handwritten margin labels ("8.", "9.", "10.", "1o.", "q9")
+function parseQNum(raw, allowBareNumber = false) {
   let t = raw.trim()
     .replace(/^[|¦\/[\]()]+/, "")
     .replace(/[\]]+$/, "");
-  // Common handwritten OCR substitutions before punctuation
   t = t
     .replace(/^[lI|](?=[.):\s]|$)/, "1")
-    .replace(/^1[oO](?=[.):]|$)/, "10")
-    .replace(/^[oO](?=[.):]|$)/, "0")
+    .replace(/^1[oO](?=[.):\s]|$)/, "10")
+    .replace(/^[oO](?=[.):\s]|$)/, "0")
     .replace(/^[qQg](?=[.\s]?\d)/, "Q");
 
   const m = t.match(/^(?:Q(?:ue)?\.?\s*)?(\d{1,3})[.):\-]$/i)
          || t.match(/^Q\.?\s*(\d{1,3})$/i)
-         || t.match(/^\(?(\d{1,3})\)$/);
+         || t.match(/^\(?(\d{1,3})\)$/)
+         || (allowBareNumber ? t.match(/^(\d{1,3})$/) : null);
   if (!m) return null;
   const num = +m[1];
   return (num >= 1 && num <= 250) ? num : null;
 }
 
-function detectQuestions(words, W, H) {
+function detectQuestions(words, W, H, marginWords = []) {
   const cand = [];
   for (const w of words) {
-    const n = parseQNum(w.text);
-    // Allow left margin up to 75% width (supports 2-column layouts and wide notebook margins)
+    const n = parseQNum(w.text, false);
     if (n !== null && w.bbox.x0 < W * 0.75) {
       cand.push({ n, x: w.bbox.x0, y: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
+    }
+  }
+  // Merge margin-strip detections (which allow bare handwritten numbers like "8" or "10" if dot was faint)
+  for (const w of marginWords) {
+    const n = parseQNum(w.text, true);
+    if (n !== null) {
+      const dup = cand.some(c => c.n === n && Math.abs(c.y - w.bbox.y0) < H * 0.03);
+      if (!dup) cand.push({ n, x: w.bbox.x0, y: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
     }
   }
   if (!cand.length) return [];
 
   cand.sort((a, b) => a.x - b.x);
-  // Group candidates that share a vertical margin column (5% tolerance for handwritten drift)
   const groups = [];
   cand.forEach(c => {
     const g = groups[groups.length - 1];
-    if (g && c.x - g.x1 < W * 0.055) {
+    if (g && c.x - g.x1 < W * 0.08) {
       g.items.push(c);
       g.x1 = Math.max(g.x1, c.x);
     } else {
@@ -314,7 +337,6 @@ function detectQuestions(words, W, H) {
     const best = g.items.map(() => 1), prev = g.items.map(() => -1);
     g.items.forEach((c, i) => {
       for (let j = 0; j < i; j++) {
-        // Strictly increasing question numbers with reasonable step gap (e.g. 8 -> 9 -> 10, or 8 -> 10)
         const diff = c.n - g.items[j].n;
         if (diff >= 1 && diff <= 5 && best[j] + 1 > best[i]) {
           best[i] = best[j] + 1;
@@ -337,9 +359,9 @@ function detectQuestions(words, W, H) {
   });
   cols.sort((a, b) => a.x - b.x);
 
-  const pad = H * 0.012, out = [];
+  const pad = H * 0.014, out = [];
   cols.forEach((col, ci) => {
-    const left = Math.max(0, col.x - W * 0.03);
+    const left = Math.max(0, col.x - W * 0.04);
     const right = cols[ci + 1] ? cols[ci + 1].x - W * 0.01 : W;
     col.keep.forEach((q, i) => {
       const nx = col.keep[i + 1];
@@ -347,7 +369,7 @@ function detectQuestions(words, W, H) {
       const inCol = words.filter(w => w.bbox.x0 >= left && w.bbox.x0 < right && w.bbox.y0 >= q.y - 4);
       const bottom = nx
         ? Math.max(t + 30, nx.y - pad)
-        : Math.min(H, Math.max(q.y + H * 0.06, ...inCol.map(w => w.bbox.y1)) + pad);
+        : Math.min(H, Math.max(q.y + H * 0.08, ...inCol.map(w => w.bbox.y1)) + pad);
       out.push({ n: q.n, x: left, y: t, w: right - left, h: Math.max(30, bottom - t) });
     });
   });
@@ -365,32 +387,35 @@ const picks = () => { $("pick-file").onclick = () => $("scan-file").click(); $("
 picks();
 const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
 
-// Recognizes a single page, automatically testing 90°/270°/180° rotations if 0° yields < 2 sequential questions!
-async function recognizePageSmart(sch, baseCanvas, isPdf, pageIdx, label) {
-  // Phone camera/landscape photos of portrait notebooks are very often rotated 90° or 270°
-  const angles = isPdf ? [0] : (baseCanvas.width > baseCanvas.height ? [0, 90, 270, 180] : [0, 270, 90, 180]);
+// Recognizes a single page across orientations + runs dedicated margin-strip OCR for handwritten notebooks
+async function recognizePageSmart(fullWorker, marginWorker, baseCanvas, isPdf, pageIdx, label) {
+  // Landscape photos of portrait notebooks are most commonly rotated 270° (90° counter-clockwise) or 90°
+  const angles = isPdf ? [0] : (baseCanvas.width > baseCanvas.height ? [270, 90, 0, 180] : [0, 270, 90, 180]);
   let bestResult = { angle: 0, canvas: baseCanvas, rects: [], score: -1 };
 
   for (let ai = 0; ai < angles.length; ai++) {
     const deg = angles[ai];
     const candCanvas = deg === 0 ? baseCanvas : rotateCanvas(baseCanvas, deg);
-    if (ai > 0) {
-      $("scan-live-img").src = thumb(candCanvas, 900);
-      progress(0.15 + 0.65 * (ai / angles.length), `Checking orientation (${deg}°) on ${label}…`);
-    }
-    const { c, s } = prep(candCanvas);
-    const { data } = await sch.addJob("recognize", c);
-    const rects = detectQuestions(wordsOf(data), c.width, c.height).map(r => ({
+    $("scan-live-img").src = thumb(candCanvas, 900);
+    progress(0.15 + 0.65 * (ai / angles.length), `Scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
+
+    const { c, s } = prep(candCanvas, true);
+    const strip = cropMarginStrip(c, 0.22);
+
+    const [fullRes, marginRes] = await Promise.all([
+      fullWorker.recognize(c),
+      marginWorker.recognize(strip)
+    ]);
+
+    const rects = detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).map(r => ({
       n: r.n, page: pageIdx, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
     }));
 
-    // Score orientation by number of sequential questions found + OCR confidence
-    const seqBonus = rects.length >= 2 ? 10 : 0;
-    const score = rects.length * 5 + seqBonus + (data.confidence || 0) * 0.05;
+    const seqBonus = rects.length >= 2 ? 15 : 0;
+    const score = rects.length * 6 + seqBonus + (fullRes.data.confidence || 0) * 0.05;
     if (score > bestResult.score) {
       bestResult = { angle: deg, canvas: candCanvas, rects, score };
     }
-    // Stop early if we found a clear sequence of 2+ questions
     if (rects.length >= 2) break;
   }
 
@@ -404,16 +429,18 @@ async function runScan(files) {
   crops = []; pages = []; $("scan-results").innerHTML = ""; $("scan-error").textContent = "";
   ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
   $("scan-pick").classList.add("hidden"); $("scan-live").classList.remove("hidden");
-  let sch;
+  let fullWorker, marginWorker;
   try {
     progress(0.05, "Starting AI engine…");
-    sch = Tesseract.createScheduler();
-    const nW = navigator.hardwareConcurrency > 4 ? 3 : 2;
-    await Promise.all(Array.from({ length: nW }, async () => {
-      const w = await Tesseract.createWorker("eng");
-      await w.setParameters({ tessedit_pageseg_mode: "3" }); // Fully automatic page segmentation
-      sch.addWorker(w);
-    }));
+    [fullWorker, marginWorker] = await Promise.all([
+      Tesseract.createWorker("eng"),
+      Tesseract.createWorker("eng")
+    ]);
+    await fullWorker.setParameters({ tessedit_pageseg_mode: "3" });
+    await marginWorker.setParameters({
+      tessedit_pageseg_mode: "11", // Sparse text: finds isolated handwritten margin numbers like 8., 9., 10.
+      tessedit_char_whitelist: "0123456789Qq.():-oOlI"
+    });
 
     const rawPages = [];
     for (const f of files) {
@@ -427,12 +454,11 @@ async function runScan(files) {
 
     for (let i = 0; i < rawPages.length; i++) {
       const rp = rawPages[i];
-      progress(0.15 + 0.75 * (i / rawPages.length), `Scanning ${rp.label}…`);
-      const found = await recognizePageSmart(sch, rp.canvas, rp.isPdf, rp.pi, rp.label);
+      const found = await recognizePageSmart(fullWorker, marginWorker, rp.canvas, rp.isPdf, rp.pi, rp.label);
       crops.push(...found);
     }
 
-    await sch.terminate();
+    await Promise.all([fullWorker.terminate(), marginWorker.terminate()]);
     const seen = new Set();
     crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
     crops.sort((a, b) => a.n - b.n);
@@ -455,7 +481,7 @@ async function runScan(files) {
       await saveCrops();
     }
   } catch (err) {
-    try { sch && sch.terminate(); } catch (e) {}
+    try { fullWorker && fullWorker.terminate(); marginWorker && marginWorker.terminate(); } catch (e) {}
     $("scan-error").textContent = "Scan failed: " + err.message;
     $("scan-pick").classList.remove("hidden");
     $("scan-progress").classList.add("hidden");
@@ -464,30 +490,41 @@ async function runScan(files) {
 $("scan-file").addEventListener("change", e => runScan([...e.target.files]));
 $("scan-cam").addEventListener("change", e => runScan([...e.target.files]));
 
-// Manual 90° rotate & re-scan button if user wants to override orientation
+// Manual 90° rotate & re-scan button
 $("btn-scan-rescan").addEventListener("click", async () => {
   if (!pages.length) return;
   $("scan-error").textContent = "";
   ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan"].forEach(i => $(i).classList.add("hidden"));
   $("scan-results").innerHTML = "";
   progress(0.1, "Rotating 90° & re-scanning…");
-  let sch;
+  let fullWorker, marginWorker;
   try {
-    sch = Tesseract.createScheduler();
-    await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")].map(async p => sch.addWorker(await p)));
+    [fullWorker, marginWorker] = await Promise.all([
+      Tesseract.createWorker("eng"),
+      Tesseract.createWorker("eng")
+    ]);
+    await fullWorker.setParameters({ tessedit_pageseg_mode: "3" });
+    await marginWorker.setParameters({
+      tessedit_pageseg_mode: "11",
+      tessedit_char_whitelist: "0123456789Qq.():-oOlI"
+    });
     crops = [];
     for (let i = 0; i < pages.length; i++) {
       const rot = rotateCanvas(pages[i].canvas, 90);
       pages[i] = { canvas: rot, view: thumb(rot, 900) };
       $("scan-live-img").src = pages[i].view;
-      const { c, s } = prep(rot);
-      const { data } = await sch.addJob("recognize", c);
-      detectQuestions(wordsOf(data), c.width, c.height).forEach(r => crops.push({
+      const { c, s } = prep(rot, true);
+      const strip = cropMarginStrip(c, 0.22);
+      const [fullRes, marginRes] = await Promise.all([
+        fullWorker.recognize(c),
+        marginWorker.recognize(strip)
+      ]);
+      detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).forEach(r => crops.push({
         n: r.n, page: i, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
       }));
       progress(0.2 + 0.7 * ((i + 1) / pages.length), `Scanned rotated page ${i + 1}/${pages.length}…`);
     }
-    await sch.terminate();
+    await Promise.all([fullWorker.terminate(), marginWorker.terminate()]);
     const seen = new Set();
     crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
     crops.sort((a, b) => a.n - b.n);
@@ -501,7 +538,7 @@ $("btn-scan-rescan").addEventListener("click", async () => {
       renderCrops();
     }
   } catch (err) {
-    try { sch && sch.terminate(); } catch (e) {}
+    try { fullWorker && fullWorker.terminate(); marginWorker && marginWorker.terminate(); } catch (e) {}
     $("scan-progress").classList.add("hidden");
     $("scan-error").textContent = "Rotate failed: " + err.message;
   }
