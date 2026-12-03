@@ -207,7 +207,7 @@ function rotateCanvas(src, deg) {
   return c;
 }
 
-// ---------- AI question detection (Multi-orientation + Margin Strip + Handwritten & Printed OCR) ----------
+// ---------- AI question detection + Band-Splitter Fallback ----------
 let pages = [];   // {canvas, view}
 const scanBar = $("scan-bar"), scanStatus = $("scan-status");
 const progress = (p, msg) => { $("scan-progress").classList.remove("hidden"); scanBar.style.width = Math.round(p * 100) + "%"; scanStatus.textContent = msg; };
@@ -237,8 +237,6 @@ async function pagesFromFile(file, onPage) {
   }
 }
 
-// High-contrast ink isolation: uses Red channel heavily so red notebook margin lines disappear,
-// and adaptive binarization so faint ruled lines turn pure white while pen ink turns crisp black.
 function prep(src, binarize = true) {
   const maxDim = Math.max(src.width, src.height);
   const s = maxDim < 2000 ? 2000 / maxDim : 1;
@@ -248,7 +246,6 @@ function prep(src, binarize = true) {
   const im = x.getImageData(0, 0, c.width, c.height), d = im.data, hist = new Uint32Array(256);
 
   for (let i = 0; i < d.length; i += 4) {
-    // Red-weighted luminance suppresses red margin lines and light blue ruled lines
     const g = Math.max(0, Math.min(255, (d[i] * 0.55 + d[i + 1] * 0.35 + d[i + 2] * 0.10) | 0));
     d[i] = g; hist[g]++;
   }
@@ -259,20 +256,14 @@ function prep(src, binarize = true) {
 
   for (let i = 0; i < d.length; i += 4) {
     let v = (d[i] - lo) * k;
-    if (binarize) {
-      // Push paper + faint ruled lines to 255, keep dark pen ink crisp
-      v = v > 165 ? 255 : Math.max(0, v * 0.75);
-    } else {
-      v = v < 128 ? (v * v) / 128 : 255 - ((255 - v) * (255 - v)) / 128;
-    }
+    v = binarize ? (v > 180 ? 255 : Math.max(0, v * 0.72)) : (v < 128 ? (v * v) / 128 : 255 - ((255 - v) * (255 - v)) / 128);
     v = Math.max(0, Math.min(255, v));
     d[i] = d[i + 1] = d[i + 2] = v;
   }
   x.putImageData(im, 0, 0); return { c, s };
 }
 
-// Extracts just the left margin strip (where handwritten Q numbers like "8.", "9.", "10." sit)
-function cropMarginStrip(preppedCanvas, stripRatio = 0.22) {
+function cropMarginStrip(preppedCanvas, stripRatio = 0.24) {
   const sw = Math.round(preppedCanvas.width * stripRatio);
   const sc = document.createElement("canvas");
   sc.width = sw;
@@ -281,11 +272,8 @@ function cropMarginStrip(preppedCanvas, stripRatio = 0.22) {
   return sc;
 }
 
-// Parses question numbers from printed ("1.", "Q2)", "Q.3") and handwritten margin labels ("8.", "9.", "10.", "1o.", "q9")
 function parseQNum(raw, allowBareNumber = false) {
-  let t = raw.trim()
-    .replace(/^[|¦\/[\]()]+/, "")
-    .replace(/[\]]+$/, "");
+  let t = raw.trim().replace(/^[|¦\/[\]()]+/, "").replace(/[\]]+$/, "");
   t = t
     .replace(/^[lI|](?=[.):\s]|$)/, "1")
     .replace(/^1[oO](?=[.):\s]|$)/, "10")
@@ -305,11 +293,8 @@ function detectQuestions(words, W, H, marginWords = []) {
   const cand = [];
   for (const w of words) {
     const n = parseQNum(w.text, false);
-    if (n !== null && w.bbox.x0 < W * 0.75) {
-      cand.push({ n, x: w.bbox.x0, y: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
-    }
+    if (n !== null && w.bbox.x0 < W * 0.75) cand.push({ n, x: w.bbox.x0, y: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
   }
-  // Merge margin-strip detections (which allow bare handwritten numbers like "8" or "10" if dot was faint)
   for (const w of marginWords) {
     const n = parseQNum(w.text, true);
     if (n !== null) {
@@ -323,12 +308,8 @@ function detectQuestions(words, W, H, marginWords = []) {
   const groups = [];
   cand.forEach(c => {
     const g = groups[groups.length - 1];
-    if (g && c.x - g.x1 < W * 0.08) {
-      g.items.push(c);
-      g.x1 = Math.max(g.x1, c.x);
-    } else {
-      groups.push({ items: [c], x1: c.x });
-    }
+    if (g && c.x - g.x1 < W * 0.08) { g.items.push(c); g.x1 = Math.max(g.x1, c.x); }
+    else groups.push({ items: [c], x1: c.x });
   });
 
   groups.forEach(g => {
@@ -338,24 +319,18 @@ function detectQuestions(words, W, H, marginWords = []) {
     g.items.forEach((c, i) => {
       for (let j = 0; j < i; j++) {
         const diff = c.n - g.items[j].n;
-        if (diff >= 1 && diff <= 5 && best[j] + 1 > best[i]) {
-          best[i] = best[j] + 1;
-          prev[i] = j;
-        }
+        if (diff >= 1 && diff <= 5 && best[j] + 1 > best[i]) { best[i] = best[j] + 1; prev[i] = j; }
       }
     });
     let k = best.indexOf(Math.max(...best));
-    g.keep = [];
-    g.score = best[k];
+    g.keep = []; g.score = best[k];
     for (; k >= 0; k = prev[k]) g.keep.unshift(g.items[k]);
   });
 
   const top = groups.reduce((a, b) => b.score > a.score || (b.score === a.score && b.x < a.x) ? b : a);
   const cols = [top];
   groups.forEach(g => {
-    if (g !== top && g.score >= Math.max(2, top.score * 0.5) && cols.every(c => Math.abs(c.x - g.x) > W * 0.3)) {
-      cols.push(g);
-    }
+    if (g !== top && g.score >= Math.max(2, top.score * 0.5) && cols.every(c => Math.abs(c.x - g.x) > W * 0.3)) cols.push(g);
   });
   cols.sort((a, b) => a.x - b.x);
 
@@ -367,13 +342,28 @@ function detectQuestions(words, W, H, marginWords = []) {
       const nx = col.keep[i + 1];
       const t = Math.max(0, q.y - pad);
       const inCol = words.filter(w => w.bbox.x0 >= left && w.bbox.x0 < right && w.bbox.y0 >= q.y - 4);
-      const bottom = nx
-        ? Math.max(t + 30, nx.y - pad)
-        : Math.min(H, Math.max(q.y + H * 0.08, ...inCol.map(w => w.bbox.y1)) + pad);
+      const bottom = nx ? Math.max(t + 30, nx.y - pad) : Math.min(H, Math.max(q.y + H * 0.08, ...inCol.map(w => w.bbox.y1)) + pad);
       out.push({ n: q.n, x: left, y: t, w: right - left, h: Math.max(30, bottom - t) });
     });
   });
   return out;
+}
+
+// Fallback when OCR cannot read handwritten question numbers: splits page into 3 editable bands
+function buildFallbackBands(pageIdx = 0, bands = 3) {
+  const p = pages[pageIdx];
+  if (!p) return [];
+  const W = p.canvas.width, H = p.canvas.height;
+  const bandH = H / bands;
+  const startN = nextQNumber || 1;
+  return Array.from({ length: bands }, (_, idx) => ({
+    n: startN + idx,
+    page: pageIdx,
+    x: W * 0.03,
+    y: Math.max(0, idx * bandH + H * 0.01),
+    w: W * 0.94,
+    h: Math.max(40, bandH - H * 0.02)
+  }));
 }
 
 const thumb = (c, w = 700) => { const t = document.createElement("canvas"), k = Math.min(1, w / c.width); t.width = c.width * k; t.height = c.height * k; t.getContext("2d").drawImage(c, 0, 0, t.width, t.height); return t.toDataURL("image/jpeg", .75); };
@@ -387,9 +377,7 @@ const picks = () => { $("pick-file").onclick = () => $("scan-file").click(); $("
 picks();
 const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
 
-// Recognizes a single page across orientations + runs dedicated margin-strip OCR for handwritten notebooks
 async function recognizePageSmart(fullWorker, marginWorker, baseCanvas, isPdf, pageIdx, label) {
-  // Landscape photos of portrait notebooks are most commonly rotated 270° (90° counter-clockwise) or 90°
   const angles = isPdf ? [0] : (baseCanvas.width > baseCanvas.height ? [270, 90, 0, 180] : [0, 270, 90, 180]);
   let bestResult = { angle: 0, canvas: baseCanvas, rects: [], score: -1 };
 
@@ -400,12 +388,8 @@ async function recognizePageSmart(fullWorker, marginWorker, baseCanvas, isPdf, p
     progress(0.15 + 0.65 * (ai / angles.length), `Scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
 
     const { c, s } = prep(candCanvas, true);
-    const strip = cropMarginStrip(c, 0.22);
-
-    const [fullRes, marginRes] = await Promise.all([
-      fullWorker.recognize(c),
-      marginWorker.recognize(strip)
-    ]);
+    const strip = cropMarginStrip(c, 0.24);
+    const [fullRes, marginRes] = await Promise.all([fullWorker.recognize(c), marginWorker.recognize(strip)]);
 
     const rects = detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).map(r => ({
       n: r.n, page: pageIdx, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
@@ -413,9 +397,7 @@ async function recognizePageSmart(fullWorker, marginWorker, baseCanvas, isPdf, p
 
     const seqBonus = rects.length >= 2 ? 15 : 0;
     const score = rects.length * 6 + seqBonus + (fullRes.data.confidence || 0) * 0.05;
-    if (score > bestResult.score) {
-      bestResult = { angle: deg, canvas: candCanvas, rects, score };
-    }
+    if (score > bestResult.score) bestResult = { angle: deg, canvas: candCanvas, rects, score };
     if (rects.length >= 2) break;
   }
 
@@ -432,15 +414,9 @@ async function runScan(files) {
   let fullWorker, marginWorker;
   try {
     progress(0.05, "Starting AI engine…");
-    [fullWorker, marginWorker] = await Promise.all([
-      Tesseract.createWorker("eng"),
-      Tesseract.createWorker("eng")
-    ]);
+    [fullWorker, marginWorker] = await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")]);
     await fullWorker.setParameters({ tessedit_pageseg_mode: "3" });
-    await marginWorker.setParameters({
-      tessedit_pageseg_mode: "11", // Sparse text: finds isolated handwritten margin numbers like 8., 9., 10.
-      tessedit_char_whitelist: "0123456789Qq.():-oOlI"
-    });
+    await marginWorker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "0123456789Qq.():-oOlI" });
 
     const rawPages = [];
     for (const f of files) {
@@ -461,25 +437,24 @@ async function runScan(files) {
     await Promise.all([fullWorker.terminate(), marginWorker.terminate()]);
     const seen = new Set();
     crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
+
+    let usedFallback = false;
+    if (!crops.length && pages.length) {
+      crops = buildFallbackBands(0, 3);
+      usedFallback = true;
+    }
+
     crops.sort((a, b) => a.n - b.n);
     crops.forEach(c => c.url = cropUrl(c));
     progress(1, "Done"); navigator.vibrate?.(30);
 
     $("scan-progress").classList.add("hidden");
-    if (!crops.length) {
-      $("scan-error").textContent = "Couldn't auto-detect question numbers. Tap '+ Add missing' below to crop manually, or 'Rotate & Re-scan'.";
-      $("btn-scan-add").classList.remove("hidden");
-      $("btn-scan-rescan").classList.remove("hidden");
-      return;
+    if (usedFallback) {
+      $("scan-error").textContent = "Handwriting wasn't clear enough for auto-numbering — created 3 starter boxes so you can adjust & number them easily.";
     }
-
-    if ($("opt-review").checked) {
-      renderCrops();
-      $("btn-scan-add").classList.remove("hidden");
-      $("btn-scan-rescan").classList.remove("hidden");
-    } else {
-      await saveCrops();
-    }
+    renderCrops();
+    $("btn-scan-add").classList.remove("hidden");
+    $("btn-scan-rescan").classList.remove("hidden");
   } catch (err) {
     try { fullWorker && fullWorker.terminate(); marginWorker && marginWorker.terminate(); } catch (e) {}
     $("scan-error").textContent = "Scan failed: " + err.message;
@@ -490,7 +465,6 @@ async function runScan(files) {
 $("scan-file").addEventListener("change", e => runScan([...e.target.files]));
 $("scan-cam").addEventListener("change", e => runScan([...e.target.files]));
 
-// Manual 90° rotate & re-scan button
 $("btn-scan-rescan").addEventListener("click", async () => {
   if (!pages.length) return;
   $("scan-error").textContent = "";
@@ -499,26 +473,17 @@ $("btn-scan-rescan").addEventListener("click", async () => {
   progress(0.1, "Rotating 90° & re-scanning…");
   let fullWorker, marginWorker;
   try {
-    [fullWorker, marginWorker] = await Promise.all([
-      Tesseract.createWorker("eng"),
-      Tesseract.createWorker("eng")
-    ]);
+    [fullWorker, marginWorker] = await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")]);
     await fullWorker.setParameters({ tessedit_pageseg_mode: "3" });
-    await marginWorker.setParameters({
-      tessedit_pageseg_mode: "11",
-      tessedit_char_whitelist: "0123456789Qq.():-oOlI"
-    });
+    await marginWorker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "0123456789Qq.():-oOlI" });
     crops = [];
     for (let i = 0; i < pages.length; i++) {
       const rot = rotateCanvas(pages[i].canvas, 90);
       pages[i] = { canvas: rot, view: thumb(rot, 900) };
       $("scan-live-img").src = pages[i].view;
       const { c, s } = prep(rot, true);
-      const strip = cropMarginStrip(c, 0.22);
-      const [fullRes, marginRes] = await Promise.all([
-        fullWorker.recognize(c),
-        marginWorker.recognize(strip)
-      ]);
+      const strip = cropMarginStrip(c, 0.24);
+      const [fullRes, marginRes] = await Promise.all([fullWorker.recognize(c), marginWorker.recognize(strip)]);
       detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).forEach(r => crops.push({
         n: r.n, page: i, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
       }));
@@ -527,16 +492,16 @@ $("btn-scan-rescan").addEventListener("click", async () => {
     await Promise.all([fullWorker.terminate(), marginWorker.terminate()]);
     const seen = new Set();
     crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
+    if (!crops.length && pages.length) {
+      crops = buildFallbackBands(0, 3);
+      $("scan-error").textContent = "Still no numbers read — created 3 starter boxes. Tap Adjust on any box to fit your question.";
+    }
     crops.sort((a, b) => a.n - b.n);
     crops.forEach(c => c.url = cropUrl(c));
     $("scan-progress").classList.add("hidden");
     $("btn-scan-add").classList.remove("hidden");
     $("btn-scan-rescan").classList.remove("hidden");
-    if (!crops.length) {
-      $("scan-error").textContent = "Still no numbers found at this angle. Tap 'Rotate & Re-scan' again or '+ Add missing' to crop manually.";
-    } else {
-      renderCrops();
-    }
+    renderCrops();
   } catch (err) {
     try { fullWorker && fullWorker.terminate(); marginWorker && marginWorker.terminate(); } catch (e) {}
     $("scan-progress").classList.add("hidden");
@@ -572,7 +537,7 @@ function renderCrops() {
   const nums = crops.map(c => c.n), missing = [];
   if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) missing.push(n);
   const sm = $("scan-summary"); sm.classList.toggle("hidden", !crops.length);
-  sm.innerHTML = `<span class="material-icons">${missing.length ? "info" : "check_circle"}</span><div><b>${crops.length} question${crops.length === 1 ? "" : "s"} detected</b>${missing.length ? `<br>Missing: Q${missing.join(", Q")} — tap <b>Add missing</b> to mark ${missing.length > 1 ? "them" : "it"}` : "<br>Numbers run in sequence — looks complete"}</div>`;
+  sm.innerHTML = `<span class="material-icons">${missing.length ? "info" : "check_circle"}</span><div><b>${crops.length} question${crops.length === 1 ? "" : "s"} ready</b>${missing.length ? `<br>Gap at Q${missing.join(", Q")} — edit Q numbers or tap <b>Add missing</b>` : "<br>Numbers run in sequence — tap <b>Adjust</b> on any box if needed"}</div>`;
   sm.classList.toggle("warn", missing.length > 0);
   $("btn-scan-save").classList.toggle("hidden", !crops.length);
   $("btn-scan-save").textContent = `Save ${crops.length} question${crops.length === 1 ? "" : "s"}`;
@@ -587,7 +552,7 @@ $("btn-scan-add").addEventListener("click", () => {
   c.url = cropUrl(c); crops.push(c); renderCrops(); openEditor(c);
 });
 
-// ---------- Crop editor (drag handles, works with touch) ----------
+// ---------- Crop editor ----------
 let edCrop = null;
 const edImg = $("ed-img"), edBox = $("ed-box");
 function openEditor(c) {
