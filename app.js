@@ -41,20 +41,20 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
 const today = () => new Date().toISOString().slice(0, 10);
 const fmt = d => d ? new Date(d + "T00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
 
-// Ensure a clean popup modal exists even if index.html wasn't edited manually
 function ensureKeyModal() {
   if (document.getElementById("api-key-modal-card")) return;
   const wrap = document.createElement("div");
   wrap.innerHTML = `
     <div id="api-key-modal-card" class="modal-card hidden">
       <h3><span class="material-icons spark">key</span> Gemini API Key</h3>
-      <p class="hint">Paste your free Google AI Studio API key for smarter handwriting &amp; rotation detection, or skip to use offline OCR + manual crop.</p>
+      <p class="hint">Paste your Google AI Studio API key for smarter handwriting &amp; rotation detection, or skip to use offline OCR + manual crop.</p>
       <div class="input-group">
-        <label for="gemini-key-input">Gemini API Key (saved locally in browser)</label>
+        <label for="gemini-key-input">Gemini API Key (saved in browser)</label>
         <input type="password" id="gemini-key-input" placeholder="AIza...">
       </div>
       <div class="modal-actions">
         <button type="button" id="btn-save-gemini-key" class="purple-btn-full">Save &amp; Scan with AI</button>
+        <button type="button" id="btn-clear-gemini-key" class="flat-btn">Clear Saved Key</button>
         <button type="button" id="btn-skip-gemini-key" class="ghost-btn">Skip (Use Offline OCR)</button>
         <button type="button" id="btn-cancel-gemini-key" class="flat-btn">Cancel</button>
       </div>
@@ -64,7 +64,31 @@ function ensureKeyModal() {
   modalContainer.appendChild(cardEl);
   cards.push(cardEl);
 }
+
+function ensureKeyButtonInScan() {
+  const scanCard = $("scan-modal-card");
+  if (!scanCard || document.getElementById("btn-open-key-popup")) return;
+  const pickRow = scanCard.querySelector(".pick-row");
+  if (!pickRow) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.id = "btn-open-key-popup";
+  btn.className = "ghost-btn";
+  btn.style.marginTop = "10px";
+  btn.style.width = "100%";
+  btn.innerHTML = `<span class="material-icons">key</span> ${getGeminiKey() ? "Update / Clear Gemini Key" : "Add Gemini Key"}`;
+  btn.addEventListener("click", () => openKeyPopup(null));
+  pickRow.insertAdjacentElement("afterend", btn);
+}
+
+function refreshKeyButtonLabel() {
+  const btn = document.getElementById("btn-open-key-popup");
+  if (!btn) return;
+  btn.innerHTML = `<span class="material-icons">key</span> ${getGeminiKey() ? "Update / Clear Gemini Key" : "Add Gemini Key"}`;
+}
+
 ensureKeyModal();
+ensureKeyButtonInScan();
 
 // ---------- Auth ----------
 getRedirectResult(auth).catch(() => {});
@@ -212,6 +236,7 @@ function openKeyPopup(filesToScan = null) {
 
 $("btn-save-gemini-key").addEventListener("click", () => {
   setGeminiKey($("gemini-key-input").value);
+  refreshKeyButtonLabel();
   toast(getGeminiKey() ? "Gemini API key saved" : "Gemini API key cleared");
   const files = pendingScanFiles;
   pendingScanFiles = null;
@@ -220,6 +245,13 @@ $("btn-save-gemini-key").addEventListener("click", () => {
   } else {
     openCard($("scan-modal-card"));
   }
+});
+
+$("btn-clear-gemini-key").addEventListener("click", () => {
+  setGeminiKey("");
+  $("gemini-key-input").value = "";
+  refreshKeyButtonLabel();
+  toast("Saved Gemini API key cleared");
 });
 
 $("btn-skip-gemini-key").addEventListener("click", () => {
@@ -361,10 +393,10 @@ $("btn-scan").addEventListener("click", () => {
   $("scan-pick").classList.remove("hidden");
   $("scan-file").value = "";
   $("scan-cam").value = "";
+  ensureKeyModal();
+  ensureKeyButtonInScan();
+  refreshKeyButtonLabel();
   openCard($("scan-modal-card"));
-  if (!getGeminiKey()) {
-    toast("Tip: Tap 'Set Gemini Key' or enter key when scanning");
-  }
 });
 
 async function pagesFromFile(file, onPage) {
@@ -399,7 +431,7 @@ async function detectWithGemini(canvas, apiKey) {
     "Return a JSON array of objects with 'number' (integer) and 'box_2d' ([ymin, xmin, ymax, xmax] normalized 0-1000) covering each question's full content.";
 
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -857,4 +889,35 @@ edBox.querySelectorAll("b").forEach(hd => {
   hd.addEventListener("pointerdown", e => {
     e.preventDefault();
     hd.setPointerCapture(e.pointerId);
-    const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width, s = { ...edCrop }, x0 = e.clientX, y0 = e.clientY, side = hd
+    const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width, s = { ...edCrop }, x0 = e.clientX, y0 = e.clientY, side = hd.dataset.h, MIN = 40;
+    const mv = ev => {
+      const dx = (ev.clientX - x0) / k, dy = (ev.clientY - y0) / k, c = edCrop;
+      if (side === "t") { c.y = Math.min(s.y + s.h - MIN, Math.max(0, s.y + dy)); c.h = s.y + s.h - c.y; }
+      if (side === "b") c.h = Math.min(p.height - s.y, Math.max(MIN, s.h + dy));
+      if (side === "l") { c.x = Math.min(s.x + s.w - MIN, Math.max(0, s.x + dx)); c.w = s.x + s.w - c.x; }
+      if (side === "r") c.w = Math.min(p.width - s.x, Math.max(MIN, s.w + dx));
+      place();
+    };
+    const up = () => {
+      hd.removeEventListener("pointermove", mv);
+      hd.removeEventListener("pointerup", up);
+      hd.removeEventListener("pointercancel", up);
+    };
+    hd.addEventListener("pointermove", mv);
+    hd.addEventListener("pointerup", up);
+    hd.addEventListener("pointercancel", up);
+  });
+});
+window.addEventListener("resize", () => { if (edCrop && !$("edit-card").classList.contains("hidden")) place(); });
+$("btn-ed-done").addEventListener("click", () => {
+  edCrop.url = cropUrl(edCrop);
+  openCard($("scan-modal-card"));
+  renderCrops();
+});
+
+$("btn-scan-save").addEventListener("click", async () => {
+  const btn = $("btn-scan-save");
+  btn.disabled = true;
+  try { await saveCrops(); } catch (err) { $("scan-error").textContent = err.message; renderCrops(); }
+  btn.disabled = false;
+});
