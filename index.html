@@ -13,7 +13,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=13">
+<link rel="stylesheet" href="style.css?v=14">
 <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -107,8 +107,17 @@
     <div class="pdf-toolbar"><div id="pdf-file-name">Viewing Solution</div><button id="btn-close-viewer" class="icon-btn text-white"><span class="material-icons">close</span></button></div>
     <div class="pdf-render-viewport"></div>
   </div>
+
+  <div id="confirm-modal-card" class="modal-card hidden">
+    <h3 id="confirm-title">Confirm Delete</h3>
+    <p id="confirm-message" class="hint">Are you sure you want to delete this?</p>
+    <div class="modal-actions">
+      <button type="button" id="btn-confirm-yes" class="purple-btn-full" style="background:#ef4444">Delete</button>
+      <button type="button" id="btn-confirm-no" class="flat-btn">Cancel</button>
+    </div>
+  </div>
 </div>
 <div id="toast" class="toast"></div>
-<script type="module" src="app.js?v=13"></script>
+<script type="module" src="app.js?v=14"></script>
 </body>
 </html>
