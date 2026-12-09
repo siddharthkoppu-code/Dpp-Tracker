@@ -450,4 +450,650 @@ function shrink(src, maxW = 1400) {
     const c = document.createElement("canvas");
     c.width = Math.round(w0 * scale);
     c.height = Math.round(h0 * scale);
-    c.getContext("2d").drawImage(src,
+    c.getContext("2d").drawImage(src, 0, 0, c.width, c.height);
+    url = c.toDataURL("image/jpeg", q);
+    if (url.length < 900_000) break;
+    scale *= 0.8;
+    q -= 0.05;
+  }
+  return url;
+}
+
+function rotateCanvas(src, deg) {
+  const norm = ((deg % 360) + 360) % 360;
+  if (norm === 0) return src;
+  const rad = (norm * Math.PI) / 180;
+  const swap = norm % 180 !== 0;
+  const c = document.createElement("canvas");
+  c.width = swap ? src.height : src.width;
+  c.height = swap ? src.width : src.height;
+  const ctx = c.getContext("2d");
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate(rad);
+  ctx.drawImage(src, -src.width / 2, -src.height / 2);
+  return c;
+}
+
+// ---------- Gemini Vision (Multi-Key + Model Cascade) + Offline OCR Fallback ----------
+const scanBar = $("scan-bar"), scanStatus = $("scan-status");
+const progress = (p, msg) => {
+  $("scan-progress").classList.remove("hidden");
+  scanBar.style.width = Math.round(p * 100) + "%";
+  scanStatus.textContent = msg;
+};
+
+$("btn-scan").addEventListener("click", () => {
+  crops = [];
+  pages = [];
+  $("scan-results").innerHTML = "";
+  $("scan-error").textContent = "";
+  ["scan-progress", "scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
+  $("scan-pick").classList.remove("hidden");
+  $("scan-file").value = "";
+  $("scan-cam").value = "";
+  ensureKeyModal();
+  ensureConfirmModal();
+  ensureKeyButtonInScan();
+  refreshKeyButtonLabel();
+  openCard($("scan-modal-card"));
+});
+
+async function pagesFromFile(file, onPage) {
+  if (file.type === "application/pdf") {
+    const blob = await fetch("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js").then(r => r.blob());
+    pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p), base = page.getViewport({ scale: 1 }), vp = page.getViewport({ scale: Math.min(3, 2000 / base.width) });
+      const c = document.createElement("canvas");
+      c.width = vp.width;
+      c.height = vp.height;
+      await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+      await onPage(c, `${file.name} · page ${p}/${pdf.numPages}`, true);
+    }
+  } else {
+    const img = await loadImg(URL.createObjectURL(file));
+    const k = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * k);
+    c.height = Math.round(img.naturalHeight * k);
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    await onPage(c, file.name, false);
+  }
+}
+
+async function callGeminiModel(canvas, apiKey, modelSpec) {
+  const base64Data = canvas.toDataURL("image/jpeg", 0.88).split(",")[1];
+  const prompt =
+    "Analyze this student's DPP worksheet or handwritten notebook page. " +
+    "1) Determine the clockwise rotation angle ('rotate_cw': 0, 90, 180, or 270) needed to make the handwriting/text upright and readable. " +
+    "2) In the CURRENT image orientation (before rotation), locate every distinct numbered question and its complete handwritten/printed solution block (e.g. 1, 2, 8, 9, 10). " +
+    "3) For each question, return its integer 'number' and tight bounding box 'box_2d' as [ymin, xmin, ymax, xmax] normalized 0-1000 (0=top/left, 1000=bottom/right of the CURRENT image), including the question number and all steps/diagrams of that solution without overlapping neighboring questions. " +
+    "Do not invent numbers that are not written on the page.";
+
+  const generationConfig = {
+    temperature: 0.1,
+    maxOutputTokens: 8192,
+    responseMimeType: "application/json",
+    thinkingConfig: { thinkingLevel: modelSpec.thinkingLevel },
+    responseSchema: {
+      type: "OBJECT",
+      properties: {
+        rotate_cw: { type: "INTEGER" },
+        questions: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              number: { type: "INTEGER" },
+              box_2d: { type: "ARRAY", items: { type: "INTEGER" } }
+            },
+            required: ["number", "box_2d"]
+          }
+        }
+      },
+      required: ["rotate_cw", "questions"]
+    }
+  };
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelSpec.id}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: prompt },
+            { inline_data: { mime_type: "image/jpeg", data: base64Data } }
+          ]
+        }],
+        generationConfig
+      })
+    }
+  );
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => null);
+    const msg = errBody?.error?.message || (await res.text().catch(() => "")) || `HTTP ${res.status}`;
+    const err = new Error(`${modelSpec.id} (${res.status}): ${msg.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = await res.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+  const parsed = JSON.parse(rawText);
+  const rotateCw = [0, 90, 180, 270].includes(Number(parsed?.rotate_cw)) ? Number(parsed.rotate_cw) : 0;
+  const list = Array.isArray(parsed?.questions) ? parsed.questions : [];
+
+  const valid = [];
+  for (const item of list) {
+    const num = Number(item?.number);
+    if (!Number.isInteger(num) || num < 1 || num > 500) continue;
+    if (!Array.isArray(item?.box_2d) || item.box_2d.length !== 4) continue;
+    const [ymin, xmin, ymax, xmax] = item.box_2d.map(Number);
+    if (![ymin, xmin, ymax, xmax].every(Number.isFinite)) continue;
+    const y0 = Math.max(0, Math.min(1000, ymin - 8));
+    const x0 = Math.max(0, Math.min(1000, xmin - 8));
+    const y1 = Math.max(0, Math.min(1000, ymax + 8));
+    const x1 = Math.max(0, Math.min(1000, xmax + 8));
+    if (y1 - y0 < 25 || x1 - x0 < 40) continue;
+    valid.push({
+      n: num,
+      x: (x0 / 1000) * canvas.width,
+      y: (y0 / 1000) * canvas.height,
+      w: ((x1 - x0) / 1000) * canvas.width,
+      h: ((y1 - y0) / 1000) * canvas.height
+    });
+  }
+  return { rotateCw, rects: valid };
+}
+
+function mapRectsForRotation(rects, origW, origH, rotateCw) {
+  const norm = ((rotateCw % 360) + 360) % 360;
+  if (norm === 0) return rects;
+  return rects.map(r => {
+    if (norm === 90) {
+      return { n: r.n, x: origH - (r.y + r.h), y: r.x, w: r.h, h: r.w };
+    }
+    if (norm === 180) {
+      return { n: r.n, x: origW - (r.x + r.w), y: origH - (r.y + r.h), w: r.w, h: r.h };
+    }
+    return { n: r.n, x: r.y, y: origW - (r.x + r.w), w: r.h, h: r.w };
+  });
+}
+
+async function detectWithGeminiCascade(canvas, keys, pageIdx, label, baseProg) {
+  let lastErr = null;
+  for (let mIdx = 0; mIdx < GEMINI_MODELS.length; mIdx++) {
+    const modelSpec = GEMINI_MODELS[mIdx];
+    for (let kOffset = 0; kOffset < keys.length; kOffset++) {
+      const kIdx = (keyRotationIndex + kOffset) % keys.length;
+      const apiKey = keys[kIdx];
+      progress(
+        baseProg,
+        `AI Vision (${modelSpec.id}${keys.length > 1 ? ` · key ${kIdx + 1}/${keys.length}` : ""}) on ${label}…`
+      );
+      try {
+        const { rotateCw, rects } = await callGeminiModel(canvas, apiKey, modelSpec);
+        keyRotationIndex = (kIdx + 1) % keys.length;
+        if (rotateCw !== 0) {
+          const rotated = rotateCanvas(canvas, rotateCw);
+          pages[pageIdx] = { canvas: rotated, view: thumb(rotated, 900) };
+          $("scan-live-img").src = pages[pageIdx].view;
+          const mapped = mapRectsForRotation(rects, canvas.width, canvas.height, rotateCw);
+          return mapped.map(r => ({ ...r, page: pageIdx }));
+        }
+        return rects.map(r => ({ ...r, page: pageIdx }));
+      } catch (err) {
+        lastErr = err;
+        if (err.status === 429) {
+          await new Promise(r => setTimeout(r, 350));
+        }
+      }
+    }
+  }
+  throw lastErr || new Error("All Gemini models/keys failed");
+}
+
+// ---------- Offline On-Device OCR + Layout Detector ----------
+function prep(src, binarize = true) {
+  const maxDim = Math.max(src.width, src.height);
+  const s = maxDim < 2000 ? 2000 / maxDim : 1;
+  const c = document.createElement("canvas");
+  c.width = Math.round(src.width * s);
+  c.height = Math.round(src.height * s);
+  const x = c.getContext("2d");
+  x.drawImage(src, 0, 0, c.width, c.height);
+  const im = x.getImageData(0, 0, c.width, c.height), d = im.data, hist = new Uint32Array(256);
+
+  for (let i = 0; i < d.length; i += 4) {
+    const g = Math.max(0, Math.min(255, (d[i] * 0.55 + d[i + 1] * 0.35 + d[i + 2] * 0.10) | 0));
+    d[i] = g;
+    hist[g]++;
+  }
+  const n = d.length / 4;
+  let lo = 0, hi = 255, a = 0;
+  while (lo < 254 && (a += hist[lo]) < n * 0.01) lo++;
+  a = 0;
+  while (hi > lo + 1 && (a += hist[hi]) < n * 0.12) hi--;
+  const k = 255 / Math.max(1, hi - lo);
+
+  for (let i = 0; i < d.length; i += 4) {
+    let v = (d[i] - lo) * k;
+    v = binarize ? (v > 180 ? 255 : Math.max(0, v * 0.72)) : (v < 128 ? (v * v) / 128 : 255 - ((255 - v) * (255 - v)) / 128);
+    v = Math.max(0, Math.min(255, v));
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
+  x.putImageData(im, 0, 0);
+  return { c, s };
+}
+
+function cropMarginStrip(preppedCanvas, stripRatio = 0.24) {
+  const sw = Math.round(preppedCanvas.width * stripRatio);
+  const sc = document.createElement("canvas");
+  sc.width = sw;
+  sc.height = preppedCanvas.height;
+  sc.getContext("2d").drawImage(preppedCanvas, 0, 0, sw, preppedCanvas.height, 0, 0, sw, preppedCanvas.height);
+  return sc;
+}
+
+function parseQNum(raw, allowBareNumber = false) {
+  let t = raw.trim().replace(/^[|¦\/[\]()]+/, "").replace(/[\]]+$/, "");
+  t = t
+    .replace(/^[lI|](?=[.):\s]|$)/, "1")
+    .replace(/^1[oO](?=[.):\s]|$)/, "10")
+    .replace(/^[oO](?=[.):\s]|$)/, "0")
+    .replace(/^[qQg](?=[.\s]?\d)/, "Q");
+
+  const m = t.match(/^(?:Q(?:ue)?\.?\s*)?(\d{1,3})[.):\-]$/i)
+         || t.match(/^Q\.?\s*(\d{1,3})$/i)
+         || t.match(/^\(?(\d{1,3})\)$/)
+         || (allowBareNumber ? t.match(/^(\d{1,3})$/) : null);
+  if (!m) return null;
+  const num = +m[1];
+  return (num >= 1 && num <= 250) ? num : null;
+}
+
+function detectQuestions(words, W, H, marginWords = []) {
+  const cand = [];
+  for (const w of words) {
+    const n = parseQNum(w.text, false);
+    if (n !== null && w.bbox.x0 < W * 0.75) cand.push({ n, x: w.bbox.x0, y: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
+  }
+  for (const w of marginWords) {
+    const n = parseQNum(w.text, true);
+    if (n !== null) {
+      const dup = cand.some(c => c.n === n && Math.abs(c.y - w.bbox.y0) < H * 0.03);
+      if (!dup) cand.push({ n, x: w.bbox.x0, y: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 });
+    }
+  }
+  if (!cand.length) return [];
+
+  cand.sort((a, b) => a.x - b.x);
+  const groups = [];
+  cand.forEach(c => {
+    const g = groups[groups.length - 1];
+    if (g && c.x - g.x1 < W * 0.08) { g.items.push(c); g.x1 = Math.max(g.x1, c.x); }
+    else groups.push({ items: [c], x1: c.x });
+  });
+
+  groups.forEach(g => {
+    g.items.sort((a, b) => a.y - b.y);
+    g.x = g.items.reduce((s, c) => s + c.x, 0) / g.items.length;
+    const best = g.items.map(() => 1), prev = g.items.map(() => -1);
+    g.items.forEach((c, i) => {
+      for (let j = 0; j < i; j++) {
+        const diff = c.n - g.items[j].n;
+        if (diff >= 1 && diff <= 5 && best[j] + 1 > best[i]) { best[i] = best[j] + 1; prev[i] = j; }
+      }
+    });
+    let k = best.indexOf(Math.max(...best));
+    g.keep = [];
+    g.score = best[k];
+    for (; k >= 0; k = prev[k]) g.keep.unshift(g.items[k]);
+  });
+
+  const top = groups.reduce((a, b) => b.score > a.score || (b.score === a.score && b.x < a.x) ? b : a);
+  const cols = [top];
+  groups.forEach(g => {
+    if (g !== top && g.score >= Math.max(2, top.score * 0.5) && cols.every(c => Math.abs(c.x - g.x) > W * 0.3)) cols.push(g);
+  });
+  cols.sort((a, b) => a.x - b.x);
+
+  const pad = H * 0.014, out = [];
+  cols.forEach((col, ci) => {
+    const left = Math.max(0, col.x - W * 0.04);
+    const right = cols[ci + 1] ? cols[ci + 1].x - W * 0.01 : W;
+    col.keep.forEach((q, i) => {
+      const nx = col.keep[i + 1];
+      const t = Math.max(0, q.y - pad);
+      const inCol = words.filter(w => w.bbox.x0 >= left && w.bbox.x0 < right && w.bbox.y0 >= q.y - 4);
+      const bottom = nx ? Math.max(t + 30, nx.y - pad) : Math.min(H, Math.max(q.y + H * 0.08, ...inCol.map(w => w.bbox.y1)) + pad);
+      out.push({ n: q.n, x: left, y: t, w: right - left, h: Math.max(30, bottom - t) });
+    });
+  });
+  return out;
+}
+
+function buildFallbackBands(pageIdx = 0, bands = 3) {
+  const p = pages[pageIdx];
+  if (!p) return [];
+  const W = p.canvas.width, H = p.canvas.height;
+  const bandH = H / bands;
+  const startN = nextQNumber || 1;
+  return Array.from({ length: bands }, (_, idx) => ({
+    n: startN + idx,
+    page: pageIdx,
+    x: W * 0.03,
+    y: Math.max(0, idx * bandH + H * 0.01),
+    w: W * 0.94,
+    h: Math.max(40, bandH - H * 0.02)
+  }));
+}
+
+const thumb = (c, w = 700) => {
+  const t = document.createElement("canvas"), k = Math.min(1, w / c.width);
+  t.width = c.width * k;
+  t.height = c.height * k;
+  t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
+  return t.toDataURL("image/jpeg", 0.75);
+};
+function cropCanvas(c) {
+  const p = pages[c.page].canvas, o = document.createElement("canvas");
+  o.width = Math.round(c.w);
+  o.height = Math.round(c.h);
+  o.getContext("2d").drawImage(p, c.x, c.y, c.w, c.h, 0, 0, o.width, o.height);
+  return o;
+}
+const cropUrl = c => shrink(cropCanvas(c));
+
+const picks = () => {
+  $("pick-file").onclick = () => $("scan-file").click();
+  $("pick-cam").onclick = () => $("scan-cam").click();
+};
+picks();
+const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
+
+async function recognizeWithOfflineOcr(baseCanvas, isPdf, pageIdx, label) {
+  let fullWorker, marginWorker;
+  try {
+    [fullWorker, marginWorker] = await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")]);
+    await fullWorker.setParameters({ tessedit_pageseg_mode: "3" });
+    await marginWorker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "0123456789Qq.():-oOlI" });
+
+    const angles = isPdf ? [0] : (baseCanvas.width > baseCanvas.height ? [270, 90, 0, 180] : [0, 270, 90, 180]);
+    let bestResult = { canvas: baseCanvas, rects: [], score: -1 };
+
+    for (let ai = 0; ai < angles.length; ai++) {
+      const deg = angles[ai];
+      const candCanvas = deg === 0 ? baseCanvas : rotateCanvas(baseCanvas, deg);
+      $("scan-live-img").src = thumb(candCanvas, 900);
+      progress(0.2 + 0.6 * (ai / angles.length), `Offline OCR scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
+
+      const { c, s } = prep(candCanvas, true);
+      const strip = cropMarginStrip(c, 0.24);
+      const [fullRes, marginRes] = await Promise.all([fullWorker.recognize(c), marginWorker.recognize(strip)]);
+
+      const rects = detectQuestions(wordsOf(fullRes.data), c.width, c.height, wordsOf(marginRes.data)).map(r => ({
+        n: r.n, page: pageIdx, x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s
+      }));
+      const score = rects.length * 6 + (rects.length >= 2 ? 15 : 0) + (fullRes.data.confidence || 0) * 0.05;
+      if (score > bestResult.score) bestResult = { canvas: candCanvas, rects, score };
+      if (rects.length >= 2) break;
+    }
+
+    pages[pageIdx] = { canvas: bestResult.canvas, view: thumb(bestResult.canvas, 900) };
+    $("scan-live-img").src = pages[pageIdx].view;
+    return bestResult.rects;
+  } finally {
+    try { fullWorker && await fullWorker.terminate(); marginWorker && await marginWorker.terminate(); } catch (e) {}
+  }
+}
+
+async function runScan(files) {
+  if (!files || !files.length) return;
+  await executeScan(files);
+}
+
+async function executeScan(files) {
+  if (!files || !files.length) return;
+  crops = [];
+  pages = [];
+  $("scan-results").innerHTML = "";
+  $("scan-error").textContent = "";
+  ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan", "scan-done"].forEach(i => $(i).classList.add("hidden"));
+  $("scan-pick").classList.add("hidden");
+  $("scan-live").classList.remove("hidden");
+  openCard($("scan-modal-card"));
+
+  const keys = getGeminiKeys();
+  let geminiErrMsg = "";
+  try {
+    progress(0.05, "Loading pages…");
+    const rawPages = [];
+    for (const f of files) {
+      await pagesFromFile(f, async (canvas, label, isPdf) => {
+        const pi = pages.push({ canvas, view: thumb(canvas, 900) }) - 1;
+        rawPages.push({ canvas, label, isPdf, pi });
+        if (pi === 0) $("scan-live-img").src = pages[0].view;
+      });
+    }
+
+    let usedFallback = false;
+    for (let i = 0; i < rawPages.length; i++) {
+      const rp = rawPages[i];
+      const baseProg = 0.15 + 0.7 * (i / rawPages.length);
+      let found = [];
+
+      if (keys.length) {
+        try {
+          found = await detectWithGeminiCascade(rp.canvas, keys, rp.pi, rp.label, baseProg);
+        } catch (gemErr) {
+          geminiErrMsg = gemErr.message || "Gemini API error";
+          found = await recognizeWithOfflineOcr(rp.canvas, rp.isPdf, rp.pi, rp.label);
+        }
+      } else {
+        found = await recognizeWithOfflineOcr(rp.canvas, rp.isPdf, rp.pi, rp.label);
+      }
+
+      crops.push(...found);
+    }
+
+    const seen = new Set();
+    crops = crops.filter(c => !seen.has(`${c.page}-${c.n}`) && seen.add(`${c.page}-${c.n}`));
+    if (!crops.length && pages.length) {
+      crops = buildFallbackBands(0, 3);
+      usedFallback = true;
+    }
+
+    crops.sort((a, b) => a.n - b.n);
+    crops.forEach(c => c.url = cropUrl(c));
+    progress(1, "Done");
+    navigator.vibrate?.(30);
+
+    $("scan-progress").classList.add("hidden");
+    if (geminiErrMsg) {
+      $("scan-error").textContent = `Gemini fallback (${geminiErrMsg}). Review boxes below or tap Edit Key.`;
+    } else if (usedFallback) {
+      $("scan-error").textContent = "Created 3 starter crop boxes — tap Adjust to fit each question or update the Q numbers.";
+    }
+    renderCrops();
+    $("btn-scan-add").classList.remove("hidden");
+    $("btn-scan-rescan").classList.remove("hidden");
+  } catch (err) {
+    $("scan-error").textContent = "Scan failed: " + err.message;
+    $("scan-pick").classList.remove("hidden");
+    $("scan-progress").classList.add("hidden");
+  }
+}
+$("scan-file").addEventListener("change", e => runScan([...e.target.files]));
+$("scan-cam").addEventListener("change", e => runScan([...e.target.files]));
+
+$("btn-scan-rescan").addEventListener("click", async () => {
+  if (!pages.length) return;
+  $("scan-error").textContent = "";
+  ["scan-summary", "btn-scan-save", "btn-scan-add", "btn-scan-rescan"].forEach(i => $(i).classList.add("hidden"));
+  $("scan-results").innerHTML = "";
+  progress(0.1, "Rotating 90° & re-scanning…");
+  try {
+    crops = [];
+    const keys = getGeminiKeys();
+    for (let i = 0; i < pages.length; i++) {
+      const rot = rotateCanvas(pages[i].canvas, 90);
+      pages[i] = { canvas: rot, view: thumb(rot, 900) };
+      $("scan-live-img").src = pages[i].view;
+      let found = [];
+      if (keys.length) {
+        try {
+          found = await detectWithGeminiCascade(rot, keys, i, `Page ${i + 1}`, 0.2 + 0.7 * (i / pages.length));
+        } catch (e) {
+          found = await recognizeWithOfflineOcr(rot, false, i, `Page ${i + 1}`);
+        }
+      } else {
+        found = await recognizeWithOfflineOcr(rot, false, i, `Page ${i + 1}`);
+      }
+      crops.push(...found);
+      progress(0.2 + 0.7 * ((i + 1) / pages.length), `Scanned rotated page ${i + 1}/${pages.length}…`);
+    }
+    const seen = new Set();
+    crops = crops.filter(c => !seen.has(`${c.page}-${c.n}`) && seen.add(`${c.page}-${c.n}`));
+    if (!crops.length && pages.length) {
+      crops = buildFallbackBands(0, 3);
+      $("scan-error").textContent = "Created 3 starter crop boxes — tap Adjust to fit each question.";
+    }
+    crops.sort((a, b) => a.n - b.n);
+    crops.forEach(c => c.url = cropUrl(c));
+    $("scan-progress").classList.add("hidden");
+    $("btn-scan-add").classList.remove("hidden");
+    $("btn-scan-rescan").classList.remove("hidden");
+    renderCrops();
+  } catch (err) {
+    $("scan-progress").classList.add("hidden");
+    $("scan-error").textContent = "Rotate failed: " + err.message;
+  }
+});
+
+async function saveCrops() {
+  const todo = crops.filter(c => !existingNums.has(c.n)), skipped = crops.length - todo.length;
+  $("scan-progress").classList.remove("hidden");
+  $("btn-scan-save").classList.add("hidden");
+  for (let i = 0; i < todo.length; i += 6) {
+    progress(0.5 + 0.5 * i / todo.length, `Saving questions ${i + 1}–${Math.min(todo.length, i + 6)} of ${todo.length}…`);
+    await Promise.all(todo.slice(i, i + 6).map(c => addDoc(collection(db, "questions"), {
+      userId: currentUser.uid,
+      date: today(),
+      dppId: selectedDppId,
+      number: c.n,
+      notes: "",
+      fileDataStream: c.url || cropUrl(c),
+      mimeType: "image/jpeg"
+    })));
+  }
+  $("scan-progress").classList.add("hidden");
+  $("scan-results").innerHTML = "";
+  $("scan-summary").classList.add("hidden");
+  $("btn-scan-add").classList.add("hidden");
+  $("btn-scan-rescan").classList.add("hidden");
+  $("done-text").textContent = `${todo.length} question${todo.length === 1 ? "" : "s"} added` + (skipped ? ` · ${skipped} already saved` : "");
+  $("scan-done").classList.remove("hidden");
+  navigator.vibrate?.([20, 40, 20]);
+  setTimeout(() => { closeModal(); navigateToQuestions(); }, 1400);
+}
+
+function renderCrops() {
+  crops.sort((a, b) => a.n - b.n);
+  const g = $("scan-results");
+  g.innerHTML = "";
+  crops.forEach((c, i) => {
+    const d = document.createElement("div");
+    d.className = "scan-item";
+    d.style.animationDelay = i * 40 + "ms";
+    d.innerHTML = `<img src="${c.url}"><span class="edit-tag"><span class="material-icons">crop</span>Adjust</span><div>Q<input type="number" inputmode="numeric" value="${c.n}"><button title="Remove"><span class="material-icons">delete</span></button></div>`;
+    d.querySelector("img").addEventListener("click", () => openEditor(c));
+    d.querySelector(".edit-tag").addEventListener("click", () => openEditor(c));
+    d.querySelector("input").addEventListener("change", e => { c.n = +e.target.value; renderCrops(); });
+    d.querySelector("button").addEventListener("click", () => { crops.splice(crops.indexOf(c), 1); renderCrops(); });
+    g.appendChild(d);
+  });
+  const nums = crops.map(c => c.n), missing = [];
+  if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) missing.push(n);
+  const sm = $("scan-summary");
+  sm.classList.toggle("hidden", !crops.length);
+  sm.innerHTML = `<span class="material-icons">${missing.length ? "info" : "check_circle"}</span><div><b>${crops.length} question${crops.length === 1 ? "" : "s"} ready</b>${missing.length ? `<br>Gap at Q${missing.join(", Q")} — edit Q numbers or tap <b>Add missing</b>` : "<br>Numbers run in sequence — tap <b>Adjust</b> on any box if needed"}</div>`;
+  sm.classList.toggle("warn", missing.length > 0);
+  $("btn-scan-save").classList.toggle("hidden", !crops.length);
+  $("btn-scan-save").textContent = `Save ${crops.length} question${crops.length === 1 ? "" : "s"}`;
+}
+
+$("btn-scan-add").addEventListener("click", () => {
+  const nums = crops.map(c => c.n), miss = [];
+  if (nums.length) for (let n = Math.min(...nums); n <= Math.max(...nums); n++) if (!nums.includes(n)) { miss.push(n); break; }
+  const p = pages[pages.length - 1];
+  if (!p) return;
+  const fallbackN = miss[0] || (nums.length ? Math.max(...nums) + 1 : nextQNumber);
+  const c = { n: fallbackN, page: pages.length - 1, x: p.canvas.width * 0.04, y: p.canvas.height * 0.2, w: p.canvas.width * 0.92, h: p.canvas.height * 0.25 };
+  c.url = cropUrl(c);
+  crops.push(c);
+  renderCrops();
+  openEditor(c);
+});
+
+// ---------- Crop editor ----------
+let edCrop = null;
+const edImg = $("ed-img"), edBox = $("ed-box");
+function openEditor(c) {
+  edCrop = c;
+  $("ed-title").textContent = `Adjust Q${c.n}`;
+  openCard($("edit-card"));
+  edImg.onload = place;
+  edImg.src = pages[c.page].view;
+  if (edImg.complete) place();
+  setTimeout(() => edBox.scrollIntoView({ block: "center" }), 80);
+}
+function place() {
+  const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width;
+  Object.assign(edBox.style, {
+    left: edCrop.x * k + "px",
+    top: edCrop.y * k + "px",
+    width: edCrop.w * k + "px",
+    height: edCrop.h * k + "px"
+  });
+}
+edBox.querySelectorAll("b").forEach(hd => {
+  hd.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    hd.setPointerCapture(e.pointerId);
+    const p = pages[edCrop.page].canvas, k = edImg.clientWidth / p.width, s = { ...edCrop }, x0 = e.clientX, y0 = e.clientY, side = hd.dataset.h, MIN = 40;
+    const mv = ev => {
+      const dx = (ev.clientX - x0) / k, dy = (ev.clientY - y0) / k, c = edCrop;
+      if (side === "t") { c.y = Math.min(s.y + s.h - MIN, Math.max(0, s.y + dy)); c.h = s.y + s.h - c.y; }
+      if (side === "b") c.h = Math.min(p.height - s.y, Math.max(MIN, s.h + dy));
+      if (side === "l") { c.x = Math.min(s.x + s.w - MIN, Math.max(0, s.x + dx)); c.w = s.x + s.w - c.x; }
+      if (side === "r") c.w = Math.min(p.width - s.x, Math.max(MIN, s.w + dx));
+      place();
+    };
+    const up = () => {
+      hd.removeEventListener("pointermove", mv);
+      hd.removeEventListener("pointerup", up);
+      hd.removeEventListener("pointercancel", up);
+    };
+    hd.addEventListener("pointermove", mv);
+    hd.addEventListener("pointerup", up);
+    hd.addEventListener("pointercancel", up);
+  });
+});
+window.addEventListener("resize", () => { if (edCrop && !$("edit-card").classList.contains("hidden")) place(); });
+$("btn-ed-done").addEventListener("click", () => {
+  edCrop.url = cropUrl(edCrop);
+  openCard($("scan-modal-card"));
+  renderCrops();
+});
+
+$("btn-scan-save").addEventListener("click", async () => {
+  const btn = $("btn-scan-save");
+  btn.disabled = true;
+  try { await saveCrops(); } catch (err) { $("scan-error").textContent = err.message; renderCrops(); }
+  btn.disabled = false;
+});
