@@ -13,18 +13,44 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 let auth;
 try {
-  auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, inMemoryPersistence], popupRedirectResolver: browserPopupRedirectResolver });
-} catch (e) { auth = getAuth(app); }
-const db = getFirestore(app), provider = new GoogleAuthProvider();
+  auth = initializeAuth(app, {
+    persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, inMemoryPersistence],
+    popupRedirectResolver: browserPopupRedirectResolver
+  });
+} catch (e) {
+  auth = getAuth(app);
+}
+const db = getFirestore(app);
+const provider = new GoogleAuthProvider();
 const $ = id => document.getElementById(id) || document.createElement("div");
 
+// ---------- Multi-Key & Model Cascade Config ----------
 const GEMINI_KEY_STORAGE = "dpp_gemini_api_key";
-const getGeminiKey = () => localStorage.getItem(GEMINI_KEY_STORAGE) || "";
-const setGeminiKey = k => {
-  const clean = (k || "").trim();
-  if (clean) localStorage.setItem(GEMINI_KEY_STORAGE, clean);
+const GEMINI_MODELS = [
+  { id: "gemini-2.5-flash", thinkingZero: true },
+  { id: "gemini-2.5-flash-lite", thinkingZero: true },
+  { id: "gemini-2.0-flash", thinkingZero: false }
+];
+
+const getGeminiKeys = () =>
+  (localStorage.getItem(GEMINI_KEY_STORAGE) || "")
+    .split(/[\s,;]+/)
+    .map(k => k.trim())
+    .filter(Boolean);
+
+const getGeminiKeyRaw = () => localStorage.getItem(GEMINI_KEY_STORAGE) || "";
+
+const setGeminiKey = raw => {
+  const cleaned = (raw || "")
+    .split(/[\s,;]+/)
+    .map(k => k.trim())
+    .filter(Boolean)
+    .join("\n");
+  if (cleaned) localStorage.setItem(GEMINI_KEY_STORAGE, cleaned);
   else localStorage.removeItem(GEMINI_KEY_STORAGE);
 };
+
+let keyRotationIndex = 0;
 
 let currentUser = null, currentView = "subjects";
 let selectedSubject = "", selectedChapterId = "", selectedChapterName = "", selectedDppId = "", selectedDppName = "";
@@ -36,7 +62,13 @@ const btnBack = $("btn-back"), fabAdd = $("fab-add"), actionBar = $("action-bar"
 const modalContainer = $("modal-container"), cards = ["form-modal-card", "scan-modal-card", "viewer-modal-card", "edit-card", "api-key-modal-card"].map($);
 const modalError = $("modal-error-message");
 
-const toast = msg => { const t = $("toast"); t.textContent = msg; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 2600); };
+const toast = msg => {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => t.classList.remove("show"), 2600);
+};
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const today = () => new Date().toISOString().slice(0, 10);
 const fmt = d => d ? new Date(d + "T00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
@@ -46,16 +78,16 @@ function ensureKeyModal() {
   const wrap = document.createElement("div");
   wrap.innerHTML = `
     <div id="api-key-modal-card" class="modal-card hidden">
-      <h3><span class="material-icons spark">key</span> Gemini API Key</h3>
-      <p class="hint">Paste your Google AI Studio API key for smarter handwriting &amp; rotation detection, or skip to use offline OCR + manual crop.</p>
+      <h3><span class="material-icons spark">key</span> AI Engine &amp; Keys</h3>
+      <p class="hint">Paste one or more free Google AI Studio API keys (one per line or comma-separated) for automatic rotation + multi-model fallback so you never run out of quota. Or skip to run 100% on-device offline AI.</p>
       <div class="input-group">
-        <label for="gemini-key-input">Gemini API Key (saved in browser)</label>
-        <input type="password" id="gemini-key-input" placeholder="AIza...">
+        <label for="gemini-key-input">Gemini API Key(s) — saved locally on this device</label>
+        <textarea id="gemini-key-input" rows="3" placeholder="AIzaSy...&#10;(Optional: add 2nd or 3rd free key on new lines for unlimited rotation)"></textarea>
       </div>
       <div class="modal-actions">
         <button type="button" id="btn-save-gemini-key" class="purple-btn-full">Save &amp; Scan with AI</button>
-        <button type="button" id="btn-clear-gemini-key" class="flat-btn">Clear Saved Key</button>
-        <button type="button" id="btn-skip-gemini-key" class="ghost-btn">Skip (Use Offline OCR)</button>
+        <button type="button" id="btn-skip-gemini-key" class="ghost-btn">Use Offline On-Device AI (No Key)</button>
+        <button type="button" id="btn-clear-gemini-key" class="flat-btn">Clear Saved Keys</button>
         <button type="button" id="btn-cancel-gemini-key" class="flat-btn">Cancel</button>
       </div>
     </div>
@@ -76,35 +108,60 @@ function ensureKeyButtonInScan() {
   btn.className = "ghost-btn";
   btn.style.marginTop = "10px";
   btn.style.width = "100%";
-  btn.innerHTML = `<span class="material-icons">key</span> ${getGeminiKey() ? "Update / Clear Gemini Key" : "Add Gemini Key"}`;
   btn.addEventListener("click", () => openKeyPopup(null));
   pickRow.insertAdjacentElement("afterend", btn);
+  refreshKeyButtonLabel();
 }
 
 function refreshKeyButtonLabel() {
   const btn = document.getElementById("btn-open-key-popup");
   if (!btn) return;
-  btn.innerHTML = `<span class="material-icons">key</span> ${getGeminiKey() ? "Update / Clear Gemini Key" : "Add Gemini Key"}`;
+  const count = getGeminiKeys().length;
+  btn.innerHTML = count
+    ? `<span class="material-icons">key</span> Gemini AI Active (${count} key${count > 1 ? "s" : ""}) · Edit`
+    : `<span class="material-icons">memory</span> Offline On-Device AI · Add Gemini Key`;
 }
 
 ensureKeyModal();
 ensureKeyButtonInScan();
 
 // ---------- Auth ----------
-getRedirectResult(auth).catch(() => {});
-$("btn-login").addEventListener("click", async () => {
-  try { await signInWithPopup(auth, provider); }
-  catch (e) {
-    if (["auth/popup-blocked", "auth/popup-closed-by-user", "auth/cancelled-popup-request", "auth/operation-not-supported-in-this-environment"].includes(e.code) || /mobile|android|iphone/i.test(navigator.userAgent)) {
-      signInWithRedirect(auth, provider);
-    } else {
-      toast("Sign-in failed: " + e.message);
-    }
+getRedirectResult(auth).catch(err => {
+  if (err && err.code && err.code !== "auth/no-auth-event") {
+    toast("Redirect sign-in: " + err.message);
   }
 });
+
+$("btn-login").addEventListener("click", async () => {
+  const loginBtn = $("btn-login");
+  loginBtn.disabled = true;
+  try {
+    await signInWithPopup(auth, provider);
+  } catch (e) {
+    const redirectCodes = [
+      "auth/popup-blocked",
+      "auth/popup-closed-by-user",
+      "auth/cancelled-popup-request",
+      "auth/operation-not-supported-in-this-environment"
+    ];
+    if (redirectCodes.includes(e.code) || /mobile|android|iphone/i.test(navigator.userAgent)) {
+      try {
+        await signInWithRedirect(auth, provider);
+      } catch (redirErr) {
+        toast("Sign-in failed: " + redirErr.message);
+        loginBtn.disabled = false;
+      }
+      return;
+    }
+    toast("Sign-in failed: " + e.message);
+    loginBtn.disabled = false;
+  }
+});
+
 $("btn-logout").addEventListener("click", () => signOut(auth));
 onAuthStateChanged(auth, user => {
   currentUser = user;
+  $("btn-login").disabled = false;
   $("auth-screen").classList.toggle("hidden", !!user);
   $("app-screen").classList.toggle("hidden", !user);
   if (user) navigateToSubjects();
@@ -229,7 +286,7 @@ modalContainer.addEventListener("click", e => { if (e.target === modalContainer)
 
 function openKeyPopup(filesToScan = null) {
   pendingScanFiles = filesToScan;
-  $("gemini-key-input").value = getGeminiKey();
+  $("gemini-key-input").value = getGeminiKeyRaw();
   openCard($("api-key-modal-card"));
   setTimeout(() => $("gemini-key-input").focus(), 60);
 }
@@ -237,7 +294,8 @@ function openKeyPopup(filesToScan = null) {
 $("btn-save-gemini-key").addEventListener("click", () => {
   setGeminiKey($("gemini-key-input").value);
   refreshKeyButtonLabel();
-  toast(getGeminiKey() ? "Gemini API key saved" : "Gemini API key cleared");
+  const count = getGeminiKeys().length;
+  toast(count ? `Saved ${count} Gemini key${count > 1 ? "s" : ""}` : "Keys cleared");
   const files = pendingScanFiles;
   pendingScanFiles = null;
   if (files && files.length) {
@@ -251,7 +309,7 @@ $("btn-clear-gemini-key").addEventListener("click", () => {
   setGeminiKey("");
   $("gemini-key-input").value = "";
   refreshKeyButtonLabel();
-  toast("Saved Gemini API key cleared");
+  toast("Saved Gemini keys cleared");
 });
 
 $("btn-skip-gemini-key").addEventListener("click", () => {
@@ -364,8 +422,10 @@ function shrink(src, maxW = 1400) {
 }
 
 function rotateCanvas(src, deg) {
-  const rad = (deg * Math.PI) / 180;
-  const swap = deg % 180 !== 0;
+  const norm = ((deg % 360) + 360) % 360;
+  if (norm === 0) return src;
+  const rad = (norm * Math.PI) / 180;
+  const swap = norm % 180 !== 0;
   const c = document.createElement("canvas");
   c.width = swap ? src.height : src.width;
   c.height = swap ? src.width : src.height;
@@ -376,7 +436,7 @@ function rotateCanvas(src, deg) {
   return c;
 }
 
-// ---------- Gemini Vision + OCR + Band-Splitter Fallback ----------
+// ---------- Gemini Vision (Multi-Key + Model Cascade) + Offline AI Fallback ----------
 const scanBar = $("scan-bar"), scanStatus = $("scan-status");
 const progress = (p, msg) => {
   $("scan-progress").classList.remove("hidden");
@@ -423,16 +483,45 @@ async function pagesFromFile(file, onPage) {
   }
 }
 
-async function detectWithGemini(canvas, apiKey) {
-  const base64Data = canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+async function callGeminiModel(canvas, apiKey, modelSpec) {
+  const base64Data = canvas.toDataURL("image/jpeg", 0.88).split(",")[1];
   const prompt =
-    "You are inspecting a student's DPP or handwritten notebook page. " +
-    "Read the actual question numbers written on the page (for example 8, 9, 10 or Q1, Q2) — do NOT invent random numbers. " +
-    "For each distinct question/solution present, return its integer 'number' and tight bounding box 'box_2d' as [ymin, xmin, ymax, xmax] on a 0-1000 scale (0 is top/left, 1000 is bottom/right of the image as oriented). " +
-    "If a question number is unclear or missing, omit that item rather than guessing a random number.";
+    "Analyze this student's DPP worksheet or handwritten notebook page. " +
+    "1) Determine the clockwise rotation angle ('rotate_cw': 0, 90, 180, or 270) needed to make the handwriting/text upright and readable. " +
+    "2) In the CURRENT image orientation (before rotation), locate every distinct numbered question and its complete handwritten/printed solution block (e.g. 1, 2, 8, 9, 10). " +
+    "3) For each question, return its integer 'number' and tight bounding box 'box_2d' as [ymin, xmin, ymax, xmax] normalized 0-1000 (0=top/left, 1000=bottom/right of the CURRENT image), including the question number and all steps/diagrams of that solution without overlapping neighboring questions. " +
+    "Do not invent numbers that are not written on the page.";
+
+  const generationConfig = {
+    temperature: 0.1,
+    maxOutputTokens: 8192,
+    responseMimeType: "application/json",
+    responseSchema: {
+      type: "OBJECT",
+      properties: {
+        rotate_cw: { type: "INTEGER" },
+        questions: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              number: { type: "INTEGER" },
+              box_2d: { type: "ARRAY", items: { type: "INTEGER" } }
+            },
+            required: ["number", "box_2d"]
+          }
+        }
+      },
+      required: ["rotate_cw", "questions"]
+    }
+  };
+
+  if (modelSpec.thinkingZero) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
 
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelSpec.id}:generateContent?key=${encodeURIComponent(apiKey)}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -443,45 +532,38 @@ async function detectWithGemini(canvas, apiKey) {
             { inline_data: { mime_type: "image/jpeg", data: base64Data } }
           ]
         }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: "ARRAY",
-            items: {
-              type: "OBJECT",
-              properties: {
-                number: { type: "INTEGER" },
-                box_2d: { type: "ARRAY", items: { type: "INTEGER" } }
-              },
-              required: ["number", "box_2d"]
-            }
-          }
-        }
+        generationConfig
       })
     }
   );
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Gemini API ${res.status}${errText ? ": " + errText.slice(0, 120) : ""}`);
+    const errBody = await res.json().catch(() => null);
+    const msg = errBody?.error?.message || (await res.text().catch(() => "")) || `HTTP ${res.status}`;
+    const err = new Error(`${modelSpec.id} (${res.status}): ${msg.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
   }
+
   const data = await res.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "[]";
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
   const parsed = JSON.parse(rawText);
-  if (!Array.isArray(parsed)) return [];
+  const rotateCw = [0, 90, 180, 270].includes(Number(parsed?.rotate_cw)) ? Number(parsed.rotate_cw) : 0;
+  const list = Array.isArray(parsed?.questions) ? parsed.questions : [];
 
   const valid = [];
-  for (const item of parsed) {
+  for (const item of list) {
     const num = Number(item?.number);
     if (!Number.isInteger(num) || num < 1 || num > 500) continue;
     if (!Array.isArray(item?.box_2d) || item.box_2d.length !== 4) continue;
     const [ymin, xmin, ymax, xmax] = item.box_2d.map(Number);
     if (![ymin, xmin, ymax, xmax].every(Number.isFinite)) continue;
-    const y0 = Math.max(0, Math.min(1000, ymin));
-    const x0 = Math.max(0, Math.min(1000, xmin));
-    const y1 = Math.max(0, Math.min(1000, ymax));
-    const x1 = Math.max(0, Math.min(1000, xmax));
-    if (y1 - y0 < 30 || x1 - x0 < 50) continue; // filter tiny noise boxes
+    // Add slight 1% safety margin so handwritten strokes aren't clipped
+    const y0 = Math.max(0, Math.min(1000, ymin - 8));
+    const x0 = Math.max(0, Math.min(1000, xmin - 8));
+    const y1 = Math.max(0, Math.min(1000, ymax + 8));
+    const x1 = Math.max(0, Math.min(1000, xmax + 8));
+    if (y1 - y0 < 25 || x1 - x0 < 40) continue;
     valid.push({
       n: num,
       x: (x0 / 1000) * canvas.width,
@@ -490,9 +572,59 @@ async function detectWithGemini(canvas, apiKey) {
       h: ((y1 - y0) / 1000) * canvas.height
     });
   }
-  return valid;
+  return { rotateCw, rects: valid };
 }
 
+function mapRectsForRotation(rects, origW, origH, rotateCw) {
+  const norm = ((rotateCw % 360) + 360) % 360;
+  if (norm === 0) return rects;
+  return rects.map(r => {
+    if (norm === 90) {
+      return { n: r.n, x: origH - (r.y + r.h), y: r.x, w: r.h, h: r.w };
+    }
+    if (norm === 180) {
+      return { n: r.n, x: origW - (r.x + r.w), y: origH - (r.y + r.h), w: r.w, h: r.h };
+    }
+    // 270 CW
+    return { n: r.n, x: r.y, y: origW - (r.x + r.w), w: r.h, h: r.w };
+  });
+}
+
+async function detectWithGeminiCascade(canvas, keys, pageIdx, label, baseProg) {
+  let lastErr = null;
+  for (let mIdx = 0; mIdx < GEMINI_MODELS.length; mIdx++) {
+    const modelSpec = GEMINI_MODELS[mIdx];
+    for (let kOffset = 0; kOffset < keys.length; kOffset++) {
+      const kIdx = (keyRotationIndex + kOffset) % keys.length;
+      const apiKey = keys[kIdx];
+      progress(
+        baseProg,
+        `AI Vision (${modelSpec.id}${keys.length > 1 ? ` · key ${kIdx + 1}/${keys.length}` : ""}) on ${label}…`
+      );
+      try {
+        const { rotateCw, rects } = await callGeminiModel(canvas, apiKey, modelSpec);
+        keyRotationIndex = (kIdx + 1) % keys.length; // round-robin keys across requests
+        if (rotateCw !== 0) {
+          const rotated = rotateCanvas(canvas, rotateCw);
+          pages[pageIdx] = { canvas: rotated, view: thumb(rotated, 900) };
+          $("scan-live-img").src = pages[pageIdx].view;
+          const mapped = mapRectsForRotation(rects, canvas.width, canvas.height, rotateCw);
+          return mapped.map(r => ({ ...r, page: pageIdx }));
+        }
+        return rects.map(r => ({ ...r, page: pageIdx }));
+      } catch (err) {
+        lastErr = err;
+        // If invalid API key (400/403), skip to next key; if 429 rate-limited, try next key or next model
+        if (err.status === 429) {
+          await new Promise(r => setTimeout(r, 350));
+        }
+      }
+    }
+  }
+  throw lastErr || new Error("All Gemini models/keys failed");
+}
+
+// ---------- Offline On-Device AI (OCR + Layout Detector) ----------
 function prep(src, binarize = true) {
   const maxDim = Math.max(src.width, src.height);
   const s = maxDim < 2000 ? 2000 / maxDim : 1;
@@ -651,7 +783,7 @@ const picks = () => {
 picks();
 const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
 
-async function recognizeWithOcrFallback(baseCanvas, isPdf, pageIdx, label) {
+async function recognizeWithOfflineAi(baseCanvas, isPdf, pageIdx, label) {
   let fullWorker, marginWorker;
   try {
     [fullWorker, marginWorker] = await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")]);
@@ -665,7 +797,7 @@ async function recognizeWithOcrFallback(baseCanvas, isPdf, pageIdx, label) {
       const deg = angles[ai];
       const candCanvas = deg === 0 ? baseCanvas : rotateCanvas(baseCanvas, deg);
       $("scan-live-img").src = thumb(candCanvas, 900);
-      progress(0.2 + 0.6 * (ai / angles.length), `OCR scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
+      progress(0.2 + 0.6 * (ai / angles.length), `Offline AI scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
 
       const { c, s } = prep(candCanvas, true);
       const strip = cropMarginStrip(c, 0.24);
@@ -689,10 +821,6 @@ async function recognizeWithOcrFallback(baseCanvas, isPdf, pageIdx, label) {
 
 async function runScan(files) {
   if (!files || !files.length) return;
-  if (!getGeminiKey()) {
-    openKeyPopup(files);
-    return;
-  }
   await executeScan(files);
 }
 
@@ -707,7 +835,7 @@ async function executeScan(files) {
   $("scan-live").classList.remove("hidden");
   openCard($("scan-modal-card"));
 
-  const apiKey = getGeminiKey();
+  const keys = getGeminiKeys();
   let geminiErrMsg = "";
   try {
     progress(0.05, "Loading pages…");
@@ -723,25 +851,25 @@ async function executeScan(files) {
     let usedFallback = false;
     for (let i = 0; i < rawPages.length; i++) {
       const rp = rawPages[i];
-      progress(0.15 + 0.7 * (i / rawPages.length), `Analyzing ${rp.label}…`);
+      const baseProg = 0.15 + 0.7 * (i / rawPages.length);
       let found = [];
 
-      if (apiKey) {
+      if (keys.length) {
         try {
-          found = (await detectWithGemini(rp.canvas, apiKey)).map(r => ({ ...r, page: rp.pi }));
+          found = await detectWithGeminiCascade(rp.canvas, keys, rp.pi, rp.label, baseProg);
         } catch (gemErr) {
-          geminiErrMsg = gemErr.message || "Gemini error";
-          found = await recognizeWithOcrFallback(rp.canvas, rp.isPdf, rp.pi, rp.label);
+          geminiErrMsg = gemErr.message || "Gemini API error";
+          found = await recognizeWithOfflineAi(rp.canvas, rp.isPdf, rp.pi, rp.label);
         }
       } else {
-        found = await recognizeWithOcrFallback(rp.canvas, rp.isPdf, rp.pi, rp.label);
+        found = await recognizeWithOfflineAi(rp.canvas, rp.isPdf, rp.pi, rp.label);
       }
 
       crops.push(...found);
     }
 
     const seen = new Set();
-    crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
+    crops = crops.filter(c => !seen.has(`${c.page}-${c.n}`) && seen.add(`${c.page}-${c.n}`));
     if (!crops.length && pages.length) {
       crops = buildFallbackBands(0, 3);
       usedFallback = true;
@@ -754,7 +882,7 @@ async function executeScan(files) {
 
     $("scan-progress").classList.add("hidden");
     if (geminiErrMsg) {
-      $("scan-error").textContent = `Gemini fell back (${geminiErrMsg}). Check boxes & Q numbers below.`;
+      $("scan-error").textContent = `Gemini fallback (${geminiErrMsg}). Review boxes below or tap Edit Key.`;
     } else if (usedFallback) {
       $("scan-error").textContent = "Created 3 starter crop boxes — tap Adjust to fit each question or update the Q numbers.";
     }
@@ -778,26 +906,26 @@ $("btn-scan-rescan").addEventListener("click", async () => {
   progress(0.1, "Rotating 90° & re-scanning…");
   try {
     crops = [];
-    const apiKey = getGeminiKey();
+    const keys = getGeminiKeys();
     for (let i = 0; i < pages.length; i++) {
       const rot = rotateCanvas(pages[i].canvas, 90);
       pages[i] = { canvas: rot, view: thumb(rot, 900) };
       $("scan-live-img").src = pages[i].view;
       let found = [];
-      if (apiKey) {
+      if (keys.length) {
         try {
-          found = (await detectWithGemini(rot, apiKey)).map(r => ({ ...r, page: i }));
+          found = await detectWithGeminiCascade(rot, keys, i, `Page ${i + 1}`, 0.2 + 0.7 * (i / pages.length));
         } catch (e) {
-          found = await recognizeWithOcrFallback(rot, false, i, `Page ${i + 1}`);
+          found = await recognizeWithOfflineAi(rot, false, i, `Page ${i + 1}`);
         }
       } else {
-        found = await recognizeWithOcrFallback(rot, false, i, `Page ${i + 1}`);
+        found = await recognizeWithOfflineAi(rot, false, i, `Page ${i + 1}`);
       }
       crops.push(...found);
       progress(0.2 + 0.7 * ((i + 1) / pages.length), `Scanned rotated page ${i + 1}/${pages.length}…`);
     }
     const seen = new Set();
-    crops = crops.filter(c => !seen.has(c.n) && seen.add(c.n));
+    crops = crops.filter(c => !seen.has(`${c.page}-${c.n}`) && seen.add(`${c.page}-${c.n}`));
     if (!crops.length && pages.length) {
       crops = buildFallbackBands(0, 3);
       $("scan-error").textContent = "Created 3 starter crop boxes — tap Adjust to fit each question.";
