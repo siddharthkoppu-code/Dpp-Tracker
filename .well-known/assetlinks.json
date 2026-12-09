@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "io.qzz.sid7.twa",
+        "sha256_cert_fingerprints": ["69:65:B2:B4:9B:CE:29:92:C6:FE:ED:3C:6E:DC:B4:7F:38:A9:72:EF:A1:D2:7D:CD:CF:C0:4A:6D:49:1C:28:71"]
+      }
+    }]
