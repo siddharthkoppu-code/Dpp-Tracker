@@ -27,9 +27,10 @@ const $ = id => document.getElementById(id) || document.createElement("div");
 // ---------- Multi-Key & Model Cascade Config ----------
 const GEMINI_KEY_STORAGE = "dpp_gemini_api_key";
 const GEMINI_MODELS = [
-  { id: "gemini-2.5-flash", thinkingZero: true },
-  { id: "gemini-2.5-flash-lite", thinkingZero: true },
-  { id: "gemini-2.0-flash", thinkingZero: false }
+  { id: "gemini-3.8-flash", thinkingLevel: "minimal" },
+  { id: "gemini-3.6-flash", thinkingLevel: "minimal" },
+  { id: "gemini-3.5-flash-lite", thinkingLevel: "minimal" },
+  { id: "gemini-4-hydrogen", thinkingLevel: "low" }
 ];
 
 const getGeminiKeys = () =>
@@ -79,14 +80,14 @@ function ensureKeyModal() {
   wrap.innerHTML = `
     <div id="api-key-modal-card" class="modal-card hidden">
       <h3><span class="material-icons spark">key</span> AI Engine &amp; Keys</h3>
-      <p class="hint">Paste one or more free Google AI Studio API keys (one per line or comma-separated) for automatic rotation + multi-model fallback so you never run out of quota. Or skip to run 100% on-device offline AI.</p>
+      <p class="hint">Paste one or more free Google AI Studio API keys (one per line or comma-separated) for automatic rotation + multi-model fallback, or skip to run offline on-device OCR.</p>
       <div class="input-group">
         <label for="gemini-key-input">Gemini API Key(s) — saved locally on this device</label>
-        <textarea id="gemini-key-input" rows="3" placeholder="AIzaSy...&#10;(Optional: add 2nd or 3rd free key on new lines for unlimited rotation)"></textarea>
+        <textarea id="gemini-key-input" rows="3" placeholder="AIzaSy...&#10;(Optional: add 2nd or 3rd free key on new lines for automatic rotation)"></textarea>
       </div>
       <div class="modal-actions">
         <button type="button" id="btn-save-gemini-key" class="purple-btn-full">Save &amp; Scan with AI</button>
-        <button type="button" id="btn-skip-gemini-key" class="ghost-btn">Use Offline On-Device AI (No Key)</button>
+        <button type="button" id="btn-skip-gemini-key" class="ghost-btn">Use Offline On-Device OCR (No Key)</button>
         <button type="button" id="btn-clear-gemini-key" class="flat-btn">Clear Saved Keys</button>
         <button type="button" id="btn-cancel-gemini-key" class="flat-btn">Cancel</button>
       </div>
@@ -119,7 +120,7 @@ function refreshKeyButtonLabel() {
   const count = getGeminiKeys().length;
   btn.innerHTML = count
     ? `<span class="material-icons">key</span> Gemini AI Active (${count} key${count > 1 ? "s" : ""}) · Edit`
-    : `<span class="material-icons">memory</span> Offline On-Device AI · Add Gemini Key`;
+    : `<span class="material-icons">memory</span> Offline On-Device OCR · Add Gemini Key`;
 }
 
 ensureKeyModal();
@@ -436,7 +437,7 @@ function rotateCanvas(src, deg) {
   return c;
 }
 
-// ---------- Gemini Vision (Multi-Key + Model Cascade) + Offline AI Fallback ----------
+// ---------- Gemini Vision (Multi-Key + Model Cascade) + Offline OCR Fallback ----------
 const scanBar = $("scan-bar"), scanStatus = $("scan-status");
 const progress = (p, msg) => {
   $("scan-progress").classList.remove("hidden");
@@ -496,6 +497,7 @@ async function callGeminiModel(canvas, apiKey, modelSpec) {
     temperature: 0.1,
     maxOutputTokens: 8192,
     responseMimeType: "application/json",
+    thinkingConfig: { thinkingLevel: modelSpec.thinkingLevel },
     responseSchema: {
       type: "OBJECT",
       properties: {
@@ -515,10 +517,6 @@ async function callGeminiModel(canvas, apiKey, modelSpec) {
       required: ["rotate_cw", "questions"]
     }
   };
-
-  if (modelSpec.thinkingZero) {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  }
 
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${modelSpec.id}:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -558,7 +556,6 @@ async function callGeminiModel(canvas, apiKey, modelSpec) {
     if (!Array.isArray(item?.box_2d) || item.box_2d.length !== 4) continue;
     const [ymin, xmin, ymax, xmax] = item.box_2d.map(Number);
     if (![ymin, xmin, ymax, xmax].every(Number.isFinite)) continue;
-    // Add slight 1% safety margin so handwritten strokes aren't clipped
     const y0 = Math.max(0, Math.min(1000, ymin - 8));
     const x0 = Math.max(0, Math.min(1000, xmin - 8));
     const y1 = Math.max(0, Math.min(1000, ymax + 8));
@@ -585,7 +582,6 @@ function mapRectsForRotation(rects, origW, origH, rotateCw) {
     if (norm === 180) {
       return { n: r.n, x: origW - (r.x + r.w), y: origH - (r.y + r.h), w: r.w, h: r.h };
     }
-    // 270 CW
     return { n: r.n, x: r.y, y: origW - (r.x + r.w), w: r.h, h: r.w };
   });
 }
@@ -603,7 +599,7 @@ async function detectWithGeminiCascade(canvas, keys, pageIdx, label, baseProg) {
       );
       try {
         const { rotateCw, rects } = await callGeminiModel(canvas, apiKey, modelSpec);
-        keyRotationIndex = (kIdx + 1) % keys.length; // round-robin keys across requests
+        keyRotationIndex = (kIdx + 1) % keys.length;
         if (rotateCw !== 0) {
           const rotated = rotateCanvas(canvas, rotateCw);
           pages[pageIdx] = { canvas: rotated, view: thumb(rotated, 900) };
@@ -614,7 +610,6 @@ async function detectWithGeminiCascade(canvas, keys, pageIdx, label, baseProg) {
         return rects.map(r => ({ ...r, page: pageIdx }));
       } catch (err) {
         lastErr = err;
-        // If invalid API key (400/403), skip to next key; if 429 rate-limited, try next key or next model
         if (err.status === 429) {
           await new Promise(r => setTimeout(r, 350));
         }
@@ -624,7 +619,7 @@ async function detectWithGeminiCascade(canvas, keys, pageIdx, label, baseProg) {
   throw lastErr || new Error("All Gemini models/keys failed");
 }
 
-// ---------- Offline On-Device AI (OCR + Layout Detector) ----------
+// ---------- Offline On-Device OCR + Layout Detector ----------
 function prep(src, binarize = true) {
   const maxDim = Math.max(src.width, src.height);
   const s = maxDim < 2000 ? 2000 / maxDim : 1;
@@ -783,7 +778,7 @@ const picks = () => {
 picks();
 const wordsOf = d => d.words || (d.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words)));
 
-async function recognizeWithOfflineAi(baseCanvas, isPdf, pageIdx, label) {
+async function recognizeWithOfflineOcr(baseCanvas, isPdf, pageIdx, label) {
   let fullWorker, marginWorker;
   try {
     [fullWorker, marginWorker] = await Promise.all([Tesseract.createWorker("eng"), Tesseract.createWorker("eng")]);
@@ -797,7 +792,7 @@ async function recognizeWithOfflineAi(baseCanvas, isPdf, pageIdx, label) {
       const deg = angles[ai];
       const candCanvas = deg === 0 ? baseCanvas : rotateCanvas(baseCanvas, deg);
       $("scan-live-img").src = thumb(candCanvas, 900);
-      progress(0.2 + 0.6 * (ai / angles.length), `Offline AI scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
+      progress(0.2 + 0.6 * (ai / angles.length), `Offline OCR scanning ${label}${deg ? ` (${deg}°)` : ""}…`);
 
       const { c, s } = prep(candCanvas, true);
       const strip = cropMarginStrip(c, 0.24);
@@ -859,10 +854,10 @@ async function executeScan(files) {
           found = await detectWithGeminiCascade(rp.canvas, keys, rp.pi, rp.label, baseProg);
         } catch (gemErr) {
           geminiErrMsg = gemErr.message || "Gemini API error";
-          found = await recognizeWithOfflineAi(rp.canvas, rp.isPdf, rp.pi, rp.label);
+          found = await recognizeWithOfflineOcr(rp.canvas, rp.isPdf, rp.pi, rp.label);
         }
       } else {
-        found = await recognizeWithOfflineAi(rp.canvas, rp.isPdf, rp.pi, rp.label);
+        found = await recognizeWithOfflineOcr(rp.canvas, rp.isPdf, rp.pi, rp.label);
       }
 
       crops.push(...found);
@@ -916,10 +911,10 @@ $("btn-scan-rescan").addEventListener("click", async () => {
         try {
           found = await detectWithGeminiCascade(rot, keys, i, `Page ${i + 1}`, 0.2 + 0.7 * (i / pages.length));
         } catch (e) {
-          found = await recognizeWithOfflineAi(rot, false, i, `Page ${i + 1}`);
+          found = await recognizeWithOfflineOcr(rot, false, i, `Page ${i + 1}`);
         }
       } else {
-        found = await recognizeWithOfflineAi(rot, false, i, `Page ${i + 1}`);
+        found = await recognizeWithOfflineOcr(rot, false, i, `Page ${i + 1}`);
       }
       crops.push(...found);
       progress(0.2 + 0.7 * ((i + 1) / pages.length), `Scanned rotated page ${i + 1}/${pages.length}…`);
