@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut, initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, inMemoryPersistence, browserPopupRedirectResolver, signInWithRedirect, getRedirectResult } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-import { getFirestore, collection, addDoc, query, where, getDocs, getDoc, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+import { getFirestore, collection, addDoc, query, where, getDocs, getDoc, setDoc, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDhLfZ7vzJBaWqoEIzJ3M-dYrsA3Pc26YY",
@@ -24,7 +24,7 @@ const db = getFirestore(app);
 const provider = new GoogleAuthProvider();
 const $ = id => document.getElementById(id) || document.createElement("div");
 
-// ---------- Multi-Key & Model Cascade Config ----------
+// ---------- Multi-Key, Cloud Account Sync & Model Cascade Config ----------
 const GEMINI_KEY_STORAGE = "dpp_gemini_api_key";
 const GEMINI_MODELS = [
   { id: "gemini-3.8-flash", thinkingLevel: "minimal" },
@@ -33,23 +33,50 @@ const GEMINI_MODELS = [
   { id: "gemini-4-hydrogen", thinkingLevel: "low" }
 ];
 
-const getGeminiKeys = () =>
-  (localStorage.getItem(GEMINI_KEY_STORAGE) || "")
+const parseKeys = raw =>
+  (raw || "")
     .split(/[\s,;]+/)
     .map(k => k.trim())
     .filter(Boolean);
 
+const getGeminiKeys = () => parseKeys(localStorage.getItem(GEMINI_KEY_STORAGE) || "");
 const getGeminiKeyRaw = () => localStorage.getItem(GEMINI_KEY_STORAGE) || "";
 
-const setGeminiKey = raw => {
-  const cleaned = (raw || "")
-    .split(/[\s,;]+/)
-    .map(k => k.trim())
-    .filter(Boolean)
-    .join("\n");
+function saveLocalKeys(raw) {
+  const cleaned = parseKeys(raw).join("\n");
   if (cleaned) localStorage.setItem(GEMINI_KEY_STORAGE, cleaned);
   else localStorage.removeItem(GEMINI_KEY_STORAGE);
-};
+  refreshKeyButtonLabel();
+}
+
+async function syncKeysToAccount(raw) {
+  const cleaned = parseKeys(raw).join("\n");
+  saveLocalKeys(cleaned);
+  if (!currentUser) return;
+  try {
+    await setDoc(doc(db, "userSettings", currentUser.uid), {
+      geminiKeys: cleaned,
+      updatedAt: new Date().toISOString()
+    }, { merge: true });
+  } catch (e) {
+    console.warn("Could not sync keys to account:", e);
+  }
+}
+
+async function pullKeysFromAccount() {
+  if (!currentUser) return;
+  try {
+    const snap = await getDoc(doc(db, "userSettings", currentUser.uid));
+    if (snap.exists() && typeof snap.data()?.geminiKeys === "string") {
+      const cloudKeys = parseKeys(snap.data().geminiKeys).join("\n");
+      if (cloudKeys && cloudKeys !== getGeminiKeyRaw()) {
+        saveLocalKeys(cloudKeys);
+      }
+    }
+  } catch (e) {
+    console.warn("Could not load synced keys:", e);
+  }
+}
 
 let keyRotationIndex = 0;
 
@@ -80,9 +107,9 @@ function ensureKeyModal() {
   wrap.innerHTML = `
     <div id="api-key-modal-card" class="modal-card hidden">
       <h3><span class="material-icons spark">key</span> AI Engine &amp; Keys</h3>
-      <p class="hint">Paste one or more free Google AI Studio API keys (one per line or comma-separated) for automatic rotation + multi-model fallback, or skip to run offline on-device OCR.</p>
+      <p class="hint">Paste one or more free Google AI Studio API keys (one per line or comma-separated). Saved keys automatically sync to your signed-in account across your PC and phone.</p>
       <div class="input-group">
-        <label for="gemini-key-input">Gemini API Key(s) — saved locally on this device</label>
+        <label for="gemini-key-input">Gemini API Key(s) — synced with your account</label>
         <textarea id="gemini-key-input" rows="3" placeholder="AIzaSy...&#10;(Optional: add 2nd or 3rd free key on new lines for automatic rotation)"></textarea>
       </div>
       <div class="modal-actions">
@@ -116,6 +143,17 @@ function ensureConfirmModal() {
   cards.push(cardEl);
 }
 
+function ensureExportChapterBtn() {
+  if (document.getElementById("btn-export-chapter-pdf")) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.id = "btn-export-chapter-pdf";
+  btn.className = "ai-btn hidden";
+  btn.innerHTML = `<span class="material-icons">picture_as_pdf</span> Export entire chapter as 1 PDF`;
+  btn.addEventListener("click", () => exportChapterToPdf(selectedChapterId, selectedChapterName, selectedSubject));
+  actionBar.appendChild(btn);
+}
+
 function ensureKeyButtonInScan() {
   const scanCard = $("scan-modal-card");
   if (!scanCard || document.getElementById("btn-open-key-popup")) return;
@@ -143,6 +181,7 @@ function refreshKeyButtonLabel() {
 
 ensureKeyModal();
 ensureConfirmModal();
+ensureExportChapterBtn();
 ensureKeyButtonInScan();
 
 // ---------- Auth ----------
@@ -179,29 +218,38 @@ $("btn-login").addEventListener("click", async () => {
 });
 
 $("btn-logout").addEventListener("click", () => signOut(auth));
-onAuthStateChanged(auth, user => {
+onAuthStateChanged(auth, async user => {
   currentUser = user;
   $("btn-login").disabled = false;
   $("auth-screen").classList.toggle("hidden", !!user);
   $("app-screen").classList.toggle("hidden", !user);
-  if (user) navigateToSubjects();
+  if (user) {
+    await pullKeysFromAccount();
+    navigateToSubjects();
+  }
 });
 
 // ---------- Rendering ----------
-function setHeader(title, trail, canBack, canAdd, canScan) {
+function setHeader(title, trail, canBack, canAdd, mode = "none") {
   currentTitle.textContent = title;
   crumbs.textContent = trail;
   btnBack.classList.toggle("hidden", !canBack);
   fabAdd.classList.toggle("hidden", !canAdd);
-  actionBar.classList.toggle("hidden", !canScan);
+  const showScan = mode === "scan";
+  const showExport = mode === "export";
+  actionBar.classList.toggle("hidden", !(showScan || showExport));
+  $("btn-scan").classList.toggle("hidden", !showScan);
+  const expBtn = document.getElementById("btn-export-chapter-pdf");
+  if (expBtn) expBtn.classList.toggle("hidden", !showExport);
 }
 const skeleton = () => contentArea.innerHTML = '<div class="skeleton"></div>'.repeat(3);
-function card({ icon, title, sub, badge, onOpen, onDelete }, i = 0) {
+function card({ icon, title, sub, badge, onOpen, onDelete, onExport }, i = 0) {
   const d = document.createElement("div");
   d.className = "tracker-card";
   d.style.animationDelay = i * 30 + "ms";
-  d.innerHTML = `<span class="card-icon material-icons">${icon}</span><div class="card-body"><div class="card-title">${esc(title)}</div>${sub ? `<div class="card-sub">${esc(sub)}</div>` : ""}</div>${badge ? `<span class="badge">${badge}</span>` : ""}${onDelete ? '<span class="material-icons delete-btn">delete</span>' : ""}`;
+  d.innerHTML = `<span class="card-icon material-icons">${icon}</span><div class="card-body"><div class="card-title">${esc(title)}</div>${sub ? `<div class="card-sub">${esc(sub)}</div>` : ""}</div>${badge ? `<span class="badge">${badge}</span>` : ""}${onExport ? '<span class="material-icons export-btn" title="Export Chapter PDF" style="opacity:.78;padding:6px">picture_as_pdf</span>' : ""}${onDelete ? '<span class="material-icons delete-btn">delete</span>' : ""}`;
   d.addEventListener("click", onOpen);
+  if (onExport) d.querySelector(".export-btn").addEventListener("click", e => { e.stopPropagation(); onExport(); });
   if (onDelete) d.querySelector(".delete-btn").addEventListener("click", e => { e.stopPropagation(); onDelete(); });
   contentArea.appendChild(d);
 }
@@ -214,7 +262,7 @@ async function fetchList(col, ...cons) {
 // ---------- Navigation ----------
 function navigateToSubjects() {
   currentView = "subjects";
-  setHeader("Subjects", "DPP Tracker", false, false, false);
+  setHeader("Subjects", "DPP Tracker", false, false, "none");
   contentArea.innerHTML = "";
   [["Physics", "bolt"], ["Chemistry", "science"], ["Math", "calculate"]].forEach(([s, icon], i) =>
     card({ icon, title: s, sub: "Open chapters", onOpen: () => { selectedSubject = s; navigateToChapters(); } }, i));
@@ -222,13 +270,20 @@ function navigateToSubjects() {
 
 async function navigateToChapters() {
   currentView = "chapters";
-  setHeader(`${selectedSubject}`, "Chapters", true, true, false);
+  setHeader(`${selectedSubject}`, "Chapters", true, true, "none");
   skeleton();
   try {
     const items = await fetchList("chapters", where("userId", "==", currentUser.uid), where("subject", "==", selectedSubject));
     if (!items.length) return empty("menu_book", "No chapters yet. Tap + to add one.");
     contentArea.innerHTML = "";
-    items.forEach((it, i) => card({ icon: "menu_book", title: it.name, sub: fmt(it.date), onOpen: () => { selectedChapterId = it.id; selectedChapterName = it.name; navigateToDpps(); }, onDelete: () => deleteRecord("chapters", it.id) }, i));
+    items.forEach((it, i) => card({
+      icon: "menu_book",
+      title: it.name,
+      sub: fmt(it.date),
+      onOpen: () => { selectedChapterId = it.id; selectedChapterName = it.name; navigateToDpps(); },
+      onExport: () => exportChapterToPdf(it.id, it.name, selectedSubject),
+      onDelete: () => deleteRecord("chapters", it.id)
+    }, i));
   } catch (err) {
     empty("error_outline", "Error: " + esc(err.message));
   }
@@ -236,7 +291,7 @@ async function navigateToChapters() {
 
 async function navigateToDpps() {
   currentView = "dpps";
-  setHeader(selectedChapterName, `${selectedSubject} › DPPs`, true, true, false);
+  setHeader(selectedChapterName, `${selectedSubject} › DPPs`, true, true, "export");
   skeleton();
   try {
     const items = await fetchList("dpps", where("chapterId", "==", selectedChapterId));
@@ -250,7 +305,7 @@ async function navigateToDpps() {
 
 async function navigateToQuestions() {
   currentView = "questions";
-  setHeader(selectedDppName, `${selectedChapterName} › Solutions`, true, true, true);
+  setHeader(selectedDppName, `${selectedChapterName} › Solutions`, true, true, "scan");
   skeleton();
   try {
     const items = (await fetchList("questions", where("dppId", "==", selectedDppId))).sort((a, b) => (a.number || 0) - (b.number || 0));
@@ -305,6 +360,208 @@ btnBack.addEventListener("click", () => {
   else navigateToDpps();
 });
 
+// ---------- Full Chapter -> 1 PDF Export ----------
+async function dataUrlToJpegInfo(dataUrl) {
+  const img = await loadImg(dataUrl);
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  if (dataUrl.startsWith("data:image/jpeg")) {
+    return { url: dataUrl, w, h };
+  }
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0);
+  return { url: c.toDataURL("image/jpeg", 0.9), w, h };
+}
+
+async function pdfDataUrlToImages(dataUrl) {
+  const blob = await fetch("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js").then(r => r.blob());
+  pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+  const base64 = dataUrl.split(",")[1];
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
+  const out = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const base = page.getViewport({ scale: 1 });
+    const vp = page.getViewport({ scale: Math.min(2.2, 1500 / base.width) });
+    const c = document.createElement("canvas");
+    c.width = vp.width;
+    c.height = vp.height;
+    await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+    out.push({ url: c.toDataURL("image/jpeg", 0.86), w: c.width, h: c.height });
+  }
+  return out;
+}
+
+async function exportChapterToPdf(chapterId, chapterName, subjectName) {
+  const expBtn = document.getElementById("btn-export-chapter-pdf");
+  const prevHtml = expBtn ? expBtn.innerHTML : "";
+  if (expBtn) {
+    expBtn.disabled = true;
+    expBtn.innerHTML = `<span class="material-icons">hourglass_top</span> Building Chapter PDF…`;
+  }
+  toast(`Preparing PDF for ${chapterName}…`);
+
+  try {
+    const jsPDFCtor = window.jspdf?.jsPDF;
+    if (!jsPDFCtor) throw new Error("PDF library still loading. Try again in a moment.");
+
+    const dpps = (await fetchList("dpps", where("chapterId", "==", chapterId)))
+      .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, { numeric: true }));
+
+    if (!dpps.length) {
+      toast("No DPPs in this chapter to export.");
+      return;
+    }
+
+    const dppBundles = await Promise.all(dpps.map(async dpp => {
+      const qs = (await fetchList("questions", where("dppId", "==", dpp.id)))
+        .sort((a, b) => (a.number || 0) - (b.number || 0));
+      return { dpp, questions: qs };
+    }));
+
+    const totalQuestions = dppBundles.reduce((acc, b) => acc + b.questions.length, 0);
+    if (!totalQuestions) {
+      toast("No saved questions in this chapter yet.");
+      return;
+    }
+
+    const pdf = new jsPDFCtor({ orientation: "p", unit: "mm", format: "a4", compress: true });
+    const pageW = pdf.internal.pageSize.getWidth();
+    const pageH = pdf.internal.pageSize.getHeight();
+    const margin = 12;
+    const contentW = pageW - margin * 2;
+    let y = margin;
+
+    // Cover / Chapter Header Banner
+    pdf.setFillColor(108, 92, 231);
+    pdf.roundedRect(margin, y, contentW, 24, 3, 3, "F");
+    pdf.setTextColor(255, 255, 255);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(16);
+    pdf.text(`${subjectName} — ${chapterName}`, margin + 5, y + 10);
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(10);
+    pdf.text(
+      `Complete Chapter Solutions · ${dpps.length} DPP${dpps.length === 1 ? "" : "s"} · ${totalQuestions} Question${totalQuestions === 1 ? "" : "s"} · Exported ${today()}`,
+      margin + 5,
+      y + 18
+    );
+    y += 30;
+
+    const ensureSpace = neededH => {
+      if (y + neededH > pageH - margin) {
+        pdf.addPage();
+        y = margin;
+      }
+    };
+
+    for (let bi = 0; bi < dppBundles.length; bi++) {
+      const { dpp, questions } = dppBundles[bi];
+      if (expBtn) {
+        expBtn.innerHTML = `<span class="material-icons">hourglass_top</span> Exporting DPP ${bi + 1}/${dppBundles.length}…`;
+      }
+
+      ensureSpace(16);
+      pdf.setFillColor(238, 240, 252);
+      pdf.roundedRect(margin, y, contentW, 10, 2, 2, "F");
+      pdf.setTextColor(45, 42, 90);
+      pdf.setFont("helvetica", "bold");
+      pdf.setFontSize(12);
+      const dppHeader = `${dpp.name}${dpp.date ? `  (${fmt(dpp.date)})` : ""}  —  ${questions.length} Q${questions.length === 1 ? "" : "s"}`;
+      pdf.text(dppHeader, margin + 4, y + 6.8);
+      y += 14;
+
+      if (!questions.length) {
+        pdf.setTextColor(120, 120, 135);
+        pdf.setFont("helvetica", "italic");
+        pdf.setFontSize(10);
+        pdf.text("No questions recorded for this DPP.", margin + 2, y + 4);
+        y += 10;
+        continue;
+      }
+
+      for (const q of questions) {
+        ensureSpace(14);
+        pdf.setTextColor(88, 70, 215);
+        pdf.setFont("helvetica", "bold");
+        pdf.setFontSize(11);
+        pdf.text(`Question ${q.number}`, margin, y + 5);
+        y += 7;
+
+        if (q.notes) {
+          pdf.setTextColor(40, 40, 50);
+          pdf.setFont("helvetica", "normal");
+          pdf.setFontSize(10);
+          const wrapped = pdf.splitTextToSize(String(q.notes), contentW - 4);
+          for (const line of wrapped) {
+            ensureSpace(6);
+            pdf.text(line, margin + 2, y + 4);
+            y += 5;
+          }
+          y += 2;
+        }
+
+        if (q.fileDataStream) {
+          const imagesToDraw = q.mimeType === "application/pdf"
+            ? await pdfDataUrlToImages(q.fileDataStream)
+            : [await dataUrlToJpegInfo(q.fileDataStream)];
+
+          for (const imgInfo of imagesToDraw) {
+            const maxImgH = pageH - margin * 2 - 12;
+            let drawW = contentW;
+            let drawH = (imgInfo.h / Math.max(1, imgInfo.w)) * drawW;
+            if (drawH > maxImgH) {
+              drawH = maxImgH;
+              drawW = (imgInfo.w / Math.max(1, imgInfo.h)) * drawH;
+            }
+            ensureSpace(drawH + 4);
+            pdf.addImage(imgInfo.url, "JPEG", margin, y, drawW, drawH);
+            y += drawH + 4;
+          }
+        }
+
+        // Subtle divider between questions
+        ensureSpace(5);
+        pdf.setDrawColor(225, 228, 238);
+        pdf.line(margin, y, pageW - margin, y);
+        y += 5;
+      }
+
+      y += 3;
+    }
+
+    // Add page numbers in footer
+    const pageCount = pdf.getNumberOfPages();
+    for (let p = 1; p <= pageCount; p++) {
+      pdf.setPage(p);
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(8.5);
+      pdf.setTextColor(140, 145, 160);
+      pdf.text(`${subjectName} · ${chapterName} · Page ${p} of ${pageCount}`, pageW / 2, pageH - 5, { align: "center" });
+    }
+
+    const safeFile = `${subjectName}_${chapterName}_Solutions.pdf`.replace(/[^a-z0-9._-]+/gi, "_");
+    pdf.save(safeFile);
+    toast(`Exported ${safeFile}`);
+  } catch (err) {
+    console.error(err);
+    toast("Export failed: " + err.message);
+  } finally {
+    if (expBtn) {
+      expBtn.disabled = false;
+      expBtn.innerHTML = prevHtml || `<span class="material-icons">picture_as_pdf</span> Export entire chapter as 1 PDF`;
+    }
+  }
+}
+
 // ---------- Modals ----------
 function openCard(c) {
   modalContainer.classList.remove("hidden");
@@ -322,18 +579,18 @@ $("btn-scan-cancel").addEventListener("click", closeModal);
 $("btn-close-viewer").addEventListener("click", closeModal);
 modalContainer.addEventListener("click", e => { if (e.target === modalContainer) closeModal(); });
 
-function openKeyPopup(filesToScan = null) {
+async function openKeyPopup(filesToScan = null) {
   pendingScanFiles = filesToScan;
+  await pullKeysFromAccount();
   $("gemini-key-input").value = getGeminiKeyRaw();
   openCard($("api-key-modal-card"));
   setTimeout(() => $("gemini-key-input").focus(), 60);
 }
 
-$("btn-save-gemini-key").addEventListener("click", () => {
-  setGeminiKey($("gemini-key-input").value);
-  refreshKeyButtonLabel();
+$("btn-save-gemini-key").addEventListener("click", async () => {
+  await syncKeysToAccount($("gemini-key-input").value);
   const count = getGeminiKeys().length;
-  toast(count ? `Saved ${count} Gemini key${count > 1 ? "s" : ""}` : "Keys cleared");
+  toast(count ? `Saved & synced ${count} key${count > 1 ? "s" : ""}` : "Keys cleared");
   const files = pendingScanFiles;
   pendingScanFiles = null;
   if (files && files.length) {
@@ -343,11 +600,10 @@ $("btn-save-gemini-key").addEventListener("click", () => {
   }
 });
 
-$("btn-clear-gemini-key").addEventListener("click", () => {
-  setGeminiKey("");
+$("btn-clear-gemini-key").addEventListener("click", async () => {
+  await syncKeysToAccount("");
   $("gemini-key-input").value = "";
-  refreshKeyButtonLabel();
-  toast("Saved Gemini keys cleared");
+  toast("Saved keys cleared");
 });
 
 $("btn-skip-gemini-key").addEventListener("click", () => {
@@ -482,7 +738,7 @@ const progress = (p, msg) => {
   scanStatus.textContent = msg;
 };
 
-$("btn-scan").addEventListener("click", () => {
+$("btn-scan").addEventListener("click", async () => {
   crops = [];
   pages = [];
   $("scan-results").innerHTML = "";
@@ -494,6 +750,7 @@ $("btn-scan").addEventListener("click", () => {
   ensureKeyModal();
   ensureConfirmModal();
   ensureKeyButtonInScan();
+  await pullKeysFromAccount();
   refreshKeyButtonLabel();
   openCard($("scan-modal-card"));
 });
@@ -868,6 +1125,7 @@ async function executeScan(files) {
   $("scan-live").classList.remove("hidden");
   openCard($("scan-modal-card"));
 
+  await pullKeysFromAccount();
   const keys = getGeminiKeys();
   let geminiErrMsg = "";
   try {
